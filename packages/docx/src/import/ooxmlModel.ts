@@ -146,6 +146,12 @@ export interface OoxmlParagraph {
 /** One entry in `word/styles.xml`. */
 export interface OoxmlStyle {
   readonly styleId: string;
+  /**
+   * `w:name/@w:val` -- the style's human-readable name, which can differ entirely from its id. A
+   * style whose id is `Style17` may be named `Dialogue`, and in that file the name is the only
+   * readable signal, so both are carried.
+   */
+  readonly displayName?: string | undefined;
   /** `w:basedOn/@w:val` -- the parent style this one inherits from. */
   readonly basedOn?: string | undefined;
   readonly indent?: OoxmlIndent | undefined;

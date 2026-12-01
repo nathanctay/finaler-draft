@@ -52,3 +52,42 @@ export {
   type IndentCluster,
   type IndentClusterAnalysis,
 } from './indentClusters.js';
+
+export {
+  DocxArchiveError,
+  DOCUMENT_PART,
+  MAX_ARCHIVE_BYTES,
+  MAX_COMPRESSION_RATIO,
+  MAX_PART_BYTES,
+  readDocxParts,
+  SETTINGS_PART,
+  STYLES_PART,
+  type DocxArchiveErrorCode,
+  type DocxParts,
+} from './readArchive.js';
+
+export { parseOoxml, type ParsedDocx } from './parseOoxml.js';
+
+export { analyzeDocxIndentation, type DocxIndentationAnalysis } from './analyze.js';
+
+export {
+  classifyParagraphs,
+  LEFT_MARGIN_TOLERANCE_TWIPS,
+  type ClassificationBasis,
+  type ClassificationResult,
+  type ClassifiedParagraph,
+} from './classify.js';
+
+export { classifyStyleName, type StyleVerdict } from './styleNames.js';
+
+export {
+  isAllCaps,
+  looksLikeCharacterCue,
+  looksLikeParenthetical,
+  looksLikeProse,
+  looksLikeSceneHeading,
+  looksLikeShot,
+  looksLikeTransition,
+  readTextEvidence,
+  type TextEvidence,
+} from './textEvidence.js';

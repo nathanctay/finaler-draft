@@ -17,7 +17,8 @@
   },
   "dependencies": {
     "@finaler-draft/screenplay": "workspace:*",
-    "@finaler-draft/xml-escape": "workspace:*"
+    "@finaler-draft/xml-escape": "workspace:*",
+    "@finaler-draft/xml-parse": "workspace:*"
   },
   "devDependencies": {
     "@vitest/coverage-v8": "3.2.4",
