@@ -282,7 +282,15 @@ export function classifyParagraphs(
         basis: 'style',
         confidence: CONFIDENCE.certain,
         element: verdict.element,
-        excluded: undefined,
+        /*
+         * **Being in a table cell is orthogonal to how the element was decided**, and an earlier
+         * revision got this wrong in a way that mattered. The style fast path returned
+         * `excluded: undefined` unconditionally, so in a *styled* document -- the only kind where
+         * dual dialogue is reliably detectable -- table cells were never marked. The flattening
+         * count came out as zero for a file with twelve of them, which is precisely the silent loss
+         * the count exists to prevent.
+         */
+        excluded: measurement.tableNesting > 0 ? 'tableCell' : undefined,
       };
     }
     if (measurement.tableNesting > 0) {

@@ -91,3 +91,11 @@ export {
   readTextEvidence,
   type TextEvidence,
 } from './textEvidence.js';
+
+export {
+  assembleBlocks,
+  splitSceneNumber,
+  type AssembleOptions,
+  type AssembledBlock,
+  type AssemblyResult,
+} from './assembleBlocks.js';

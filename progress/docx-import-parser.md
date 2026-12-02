@@ -77,22 +77,77 @@ All three Word samples -- the same screenplay indented by tabs, by margins, and 
 transition. Three different mechanisms, three different geometries, one answer.
 
 The two FDX conversions agree on everything recoverable: 6 scene headings, 9 character, 9 dialogue,
-3 parenthetical, 3 transition, 3 shot. They differ only in `action` (3 vs 6), because the second
-converter **flattened dual dialogue** into a single paragraph reading
-`ADA You made it. MILES The train was late.` -- information destroyed in the file, not lost by this
-importer.
+3 parenthetical, 3 transition, 3 shot. They differ only in `action` (3 vs 6), and the reason was
+worth running down rather than assuming.
+
+An earlier revision of this document said the second converter had "destroyed" the dual dialogue by
+flattening it into one paragraph. **That was wrong, and reading the actual paragraph window
+disproved it.** That converter emits each exchange _twice_: once run-together as
+`ADA You made it. MILES The train was late.` at offset 0, and then again immediately after as proper
+sequential paragraphs -- `ADA` at 3880, `You made it.` at 2020, `MILES`, `The train was late.`. So
+the three extra `action` blocks are a redundant copy, not a loss.
+
+Nothing is done about that redundancy on purpose. Detecting it would mean deleting an action
+paragraph because it resembles dialogue nearby, and a heuristic with that shape will eventually eat
+a legitimate line of action. A redundant paragraph a writer can delete in one keystroke beats a
+missing one they have to notice first.
+
+The useful consequence is a consistency result: flattening the first converter's table produces
+exactly the sequential form the second converter emits natively, so both files import to equivalent
+screenplays -- differing only in that redundant paragraph and in scene numbers, which only the
+Screenweaver conversion carries at all.
 
 `shot` detection needed its own signal for the same reason: Screenweaver keeps
 `CLOSE ON THE ARRIVAL CLOCK` as a `Shot` style, while the other converter emits
 `CLOSE ON the arrival clock` with no style and mixed case. Capitals cannot identify it; the opening
 phrase survives, so `looksLikeShot` matches that instead.
 
+### Assembly into blocks
+
+`assembleBlocks.ts` turns classified paragraphs into canonical blocks, and is deliberately the
+dullest file in the slice: every judgement has already been made by the time a paragraph reaches it.
+It owns only the three things that need the whole sequence in hand.
+
+**Scene numbers are lifted out of the text into their own field.** Both FDX converters that emit
+them at all put the number inside the text (`1  INT. UNION STATION - NIGHT`), while the canonical
+model has a `sceneNumber` field and `packages/fdx/src/import.ts` populates it from Final Draft's own
+attribute. Leaving it embedded would make one screenplay import two different ways depending on
+which format it arrived in, and would put a number into text the renderer draws separately. Only a
+leading number is taken, only when text remains after it, and only when it fits
+`MAX_SCENE_NUMBER_LENGTH` -- the last two guards each exist because violating them produces a block
+the schema rejects.
+
+**Title-page lines are reported, not assembled.** `nonBodyLines` hands back the lines in document
+order and stops there. The canonical title page has named fields (title, credit, author, source,
+draft date, contact) and the real files offer no marker distinguishing which centred line is which
+-- `FINALER DRAFT EXPORT TEST` / `written by` / `A Test Author` is legible to a person and not to a
+rule. Guessing would file someone's name under "source". This needs the confirmation UI, and is
+listed below as unbuilt rather than quietly approximated.
+
+**Dual dialogue is flattened, on the owner's explicit decision.** The marking is detected and
+preserved, but the cells are emitted in reading order -- left column then right -- so simultaneous
+speech becomes sequential. The alternative was worse: `packages/layout` throws `UnsupportedBlockError`
+on a `dual_dialogue` block because its column geometry is unspecified, and the editor opens any
+screenplay containing one read-only with a banner. Importing faithfully would have produced documents
+the writer cannot edit. `flattenedDualDialogueParagraphs` counts what was flattened so the loss is
+reported rather than discovered; the marking survives in the classification, so the slice that
+settles the geometry can reconstruct these without re-deriving anything.
+
+**A bug here was found by that count reading zero.** The Screenweaver file has twelve table-cell
+paragraphs, and reported `flattenedDual=0`. The style fast path in `classify.ts` returned
+`excluded: undefined` unconditionally and ran _before_ the table check, so in a styled document --
+the only kind where dual dialogue is reliably detectable, since a converter that emits a two-column
+table also emits style ids -- cell content was never marked. The one deliberately lossy step of the
+import was silent in exactly the documents where it happens. Being in a table cell is orthogonal to
+how the element was decided, so the style branch now sets the marking too; the file reports
+`flattenedDual=12`, and a test pins it.
+
 ### Verification
 
 | Check                                      | Result                                  |
 | ------------------------------------------ | --------------------------------------- |
 | `pnpm lint` / `typecheck` / `format:check` | exit 0                                  |
-| `@finaler-draft/docx`                      | **192 passed**                          |
+| `@finaler-draft/docx`                      | **205 passed**                          |
 | `@finaler-draft/xml-parse`                 | 32 passed                               |
 | `@finaler-draft/fdx`                       | 100 passed (94 original + 6 shim tests) |
 | `apps/web`                                 | 1358 passed, run alone                  |
@@ -109,6 +164,17 @@ test. Highlights: ignoring the style fast path (2), labelling every indented clu
 dropping the character-cue length bound (1), stopping style-name normalization (7), skipping the
 sequence pass (3), and each of the three archive guards individually (1 each).
 
+**Eight more were applied to the assembler**, each reverted after: dropping the `tableCell`
+marking from the style fast path (the bug above), never lifting a scene number, removing the
+empty-text guard, removing the scene-number length guard, never incrementing the flattened count,
+not skipping blanks, not reporting non-body lines, and removing the root-block cap. All eight fail a
+named test.
+
+**A fourth vacuous test was caught by that run and fixed.** The empty-text guard mutation
+_survived_: the test asserted on `'42'`, which never matches the pattern at all -- it needs a
+separator after the digits -- so it passed through the no-match branch and left the guard it claimed
+to cover untested. `'42.'` is the input that reaches the guard, and with it the mutation is caught.
+
 **Three of my own tests were vacuous and were fixed.** A zip-bomb test that accepted _either_
 guard's error code still passed when one guard was deleted -- split into two tests that each pin one.
 A traversal test that never asserted other entries go _un-inflated_. And a sequence test using a
@@ -120,10 +186,13 @@ a cue, which is the case that actually needs the guard.
 
 - **No confirmation UI.** Clusters, labels, confidences and unknown style names are all reported for
   one, but nothing presents them.
-- **Nothing converts a classification into screenplay blocks yet**, so this still cannot complete an
-  import.
-- **Dual dialogue is detected but not reconstructed.** Table-cell paragraphs are classified and
-  marked, not assembled into the paired structure the canonical model has.
+- **Title pages are reported, not assembled.** `nonBodyLines` carries the lines; mapping them onto
+  the canonical title page's named fields needs a writer to confirm which line is which.
+- **Dual dialogue is flattened, not reconstructed.** Decided deliberately (above) and counted, but a
+  writer's simultaneous speech still becomes sequential until `packages/layout` has the column
+  geometry.
+- **No import entry point is wired up.** Blocks are assembled and schema-valid, but nothing in the
+  API or the editor calls this yet, so a user still cannot import a `.docx`.
 - **Part names are matched exactly** rather than resolved through `_rels/.rels`. All five samples use
   the conventional names; a document that does not is refused with a clear error.
 - **`w:firstLine` with `w:hanging`** precedence is still unverified against a real document.

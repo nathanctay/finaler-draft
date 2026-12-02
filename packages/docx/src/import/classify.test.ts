@@ -273,6 +273,32 @@ describe('classifyParagraphs', () => {
       expect(result.paragraphs[1]!.excluded).toBe('tableCell');
       expect(result.paragraphs[2]!.element).toBe('dialogue');
     });
+
+    it('keeps the cell marking when a style already decided the element', () => {
+      /*
+       * The regression this exists for: the style fast path returned `excluded: undefined`
+       * unconditionally, so in a styled document -- the only kind where dual dialogue is reliably
+       * detectable, because a converter that emits a two-column table also emits style ids -- cell
+       * content was never marked. `assembleBlocks` counts the marking to report that simultaneous
+       * speech was flattened into sequential speech, so losing it here made the one deliberately
+       * lossy step of the import silent in exactly the documents where it happens.
+       */
+      const result = classify(
+        [
+          at(0, 'ADA', { tableNesting: 1 }),
+          at(0, 'You made it.', { tableNesting: 1 }),
+          at(0, 'She waits.'),
+        ],
+        ['Character', 'Dialogue', 'Action'],
+      );
+      expect(result.paragraphs.map((p) => p.element)).toEqual(['character', 'dialogue', 'action']);
+      expect(result.paragraphs.map((p) => p.basis)).toEqual(['style', 'style', 'style']);
+      expect(result.paragraphs.map((p) => p.excluded)).toEqual([
+        'tableCell',
+        'tableCell',
+        undefined,
+      ]);
+    });
   });
 
   describe('blank paragraphs', () => {

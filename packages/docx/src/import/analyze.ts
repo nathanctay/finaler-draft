@@ -1,3 +1,4 @@
+import { assembleBlocks, type AssemblyResult } from './assembleBlocks.js';
 import { classifyParagraphs, type ClassificationResult } from './classify.js';
 import { clusterIndents, type IndentClusterAnalysis } from './indentClusters.js';
 import { measureLeadingOffset, type LeadingOffsetMeasurement } from './leadingOffset.js';
@@ -36,6 +37,8 @@ export interface DocxIndentationAnalysis {
   readonly styledTextParagraphCount: number;
   /** What each paragraph was decided to be, and on what evidence. */
   readonly classification: ClassificationResult;
+  /** The canonical blocks the import would produce. */
+  readonly assembly: AssemblyResult;
 }
 
 export function analyzeDocxIndentation(archive: Uint8Array): DocxIndentationAnalysis {
@@ -63,13 +66,16 @@ export function analyzeDocxIndentation(archive: Uint8Array): DocxIndentationAnal
     if (style.displayName !== undefined) styleDisplayNames.set(styleId, style.displayName);
   }
 
+  const classification = classifyParagraphs(
+    measurements,
+    clusters,
+    paragraphs.map((paragraph) => paragraph.properties.styleId),
+    styleDisplayNames,
+  );
+
   return {
-    classification: classifyParagraphs(
-      measurements,
-      clusters,
-      paragraphs.map((paragraph) => paragraph.properties.styleId),
-      styleDisplayNames,
-    ),
+    assembly: assembleBlocks(classification.paragraphs),
+    classification,
     clusters,
     fullyStyled: textParagraphCount > 0 && styledTextParagraphCount === textParagraphCount,
     measurements,
