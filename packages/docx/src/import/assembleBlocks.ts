@@ -50,30 +50,68 @@ export interface AssemblyResult {
 }
 
 /**
- * Lifts a leading scene number out of a heading's text into its own field.
+ * Lifts a scene number out of a heading's text into its own field.
  *
- * `1  INT. UNION STATION - NIGHT` arrives from both real FDX converters with the number inside the
- * text. The canonical model has a `sceneNumber` field for exactly this, and
- * `packages/fdx/src/import.ts` populates it from Final Draft's own `Number` attribute -- so leaving
- * it embedded here would make the same screenplay import differently depending on which format it
- * arrived in, and would put a number into text that the renderer draws separately.
+ * The canonical model has a `sceneNumber` field, and `packages/fdx/src/import.ts` populates it from
+ * Final Draft's own `Number` attribute -- so leaving a number embedded in the text would make the
+ * same screenplay import differently depending on which format it arrived in, and would put a
+ * number into text that the renderer draws separately.
  *
- * Only a *leading* number is taken, and only when something remains after it: a heading that is
- * nothing but a number is not a numbered heading, it is a stray line, and emptying its text would
- * fail validation.
+ * **Two positions are recognized, because two real producers put it in two different places.**
+ *
+ * Leading (`1  INT. UNION STATION - NIGHT`) is what both FDX-to-DOCX converters emit.
+ *
+ * Trailing (`INT. KITCHEN - DAY  (scene 12A)`) is what **this repository's own DOCX export**
+ * emits, and it was found by round-tripping that export back through this importer. WordprocessingML
+ * has no structural equivalent to FDX's `Number` attribute, so `documentXml.ts` appends the number
+ * as a trailing run rather than dropping it -- a sound decision for export, which has to keep the
+ * number visible somewhere. But it means that until this case was handled, exporting a numbered
+ * screenplay and importing it again left `(scene 12A)` welded into the heading text forever, with
+ * the field empty. Our own export was the one producer whose round trip we could not survive.
+ *
+ * Matching the trailing form is narrow rather than clever: the literal word `scene` in parentheses
+ * at the very end. That is this package's own documented output, not a guess at what someone might
+ * type, which is why it can be recognized with confidence.
+ *
+ * Leading is tried first. A heading cannot carry a number in both positions, and if one somehow did,
+ * the converters' convention is the more widespread.
+ *
+ * In both positions the number is taken only when something remains after removing it: a heading
+ * that is nothing but a number is not a numbered heading, it is a stray line, and emptying its text
+ * would fail validation.
  */
 const LEADING_SCENE_NUMBER = /^[#\s]*(\d+[a-zA-Z]?)[.):\s]\s*/;
+const TRAILING_SCENE_NUMBER = /\s*\(scene\s+([^)\s]+)\)\s*$/i;
 
 export function splitSceneNumber(text: string): {
   readonly sceneNumber: string | undefined;
   readonly text: string;
 } {
-  const match = LEADING_SCENE_NUMBER.exec(text);
-  if (!match) return { sceneNumber: undefined, text };
-  const remainder = text.slice(match[0].length).trim();
-  if (remainder === '') return { sceneNumber: undefined, text };
-  const sceneNumber = match[1]!;
-  if (sceneNumber.length > MAX_SCENE_NUMBER_LENGTH) return { sceneNumber: undefined, text };
+  const leading = LEADING_SCENE_NUMBER.exec(text);
+  if (leading) {
+    return keepIfUsable(leading[1]!, text.slice(leading[0].length).trim(), text);
+  }
+  const trailing = TRAILING_SCENE_NUMBER.exec(text);
+  if (trailing) {
+    return keepIfUsable(trailing[1]!, text.slice(0, trailing.index).trim(), text);
+  }
+  return { sceneNumber: undefined, text };
+}
+
+/**
+ * Accepts a lifted number only if both halves survive the schema: text that is not empty, and a
+ * number within `MAX_SCENE_NUMBER_LENGTH`. Otherwise the text is returned untouched, because a
+ * heading that keeps a stray number is a cosmetic problem and a block that fails validation is not.
+ */
+function keepIfUsable(
+  sceneNumber: string,
+  remainder: string,
+  original: string,
+): { readonly sceneNumber: string | undefined; readonly text: string } {
+  if (remainder === '') return { sceneNumber: undefined, text: original };
+  if (sceneNumber.length > MAX_SCENE_NUMBER_LENGTH) {
+    return { sceneNumber: undefined, text: original };
+  }
   return { sceneNumber, text: remainder };
 }
 

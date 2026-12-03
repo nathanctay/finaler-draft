@@ -147,7 +147,7 @@ how the element was decided, so the style branch now sets the marking too; the f
 | Check                                      | Result                                  |
 | ------------------------------------------ | --------------------------------------- |
 | `pnpm lint` / `typecheck` / `format:check` | exit 0                                  |
-| `@finaler-draft/docx`                      | **205 passed**                          |
+| `@finaler-draft/docx`                      | **217 passed**, 96.32% stmts            |
 | `@finaler-draft/xml-parse`                 | 32 passed                               |
 | `@finaler-draft/fdx`                       | 100 passed (94 original + 6 shim tests) |
 | `apps/web`                                 | 1358 passed, run alone                  |
@@ -181,6 +181,75 @@ A traversal test that never asserted other entries go _un-inflated_. And a seque
 slugline, which the `element === 'action'` check already excluded, so the `basis === 'fallback'`
 guard it was meant to cover was never exercised; replaced with a styled `Action` paragraph following
 a cue, which is the case that actually needs the guard.
+
+### The CI failure, and what it exposed
+
+The first push of this slice failed `checks`. The cause was mine and it was not in the import code
+at all: the root `package.json` keeps **three hand-maintained, explicitly ordered chains of
+per-package builds** -- `build:packages`, `build`, and `typecheck` -- and extracting
+`@finaler-draft/xml-parse` meant adding it to all three. I added it to two. `typecheck` went
+`layout -> xml-escape -> fdx`, so `fdx`'s `tsc` ran before `xml-parse/dist` existed, and reported
+`TS2307: Cannot find module '@finaler-draft/xml-parse'` plus eleven `TS7006` implicit-`any` errors
+downstream of it, where `parseXml` degraded to `any` under `noImplicitAny`.
+
+**It passed locally because `packages/xml-parse/dist` was already on disk** from an earlier manual
+build. The gate was green on a stale artifact and I reported it as a passing gate. Reproducing it
+now requires deleting every `dist` first, which is what a CI runner's fresh clone does for free:
+
+```
+find apps packages -maxdepth 2 -name dist -type d -exec rm -rf {} +
+```
+
+That reproduced all 13 errors exactly, and the one-line fix brings the three chains back into
+agreement -- `xml-parse` sits at the same position, before `xml-escape`, in each.
+
+**The structural problem is still there**, and this is the third time this class of bug has cost a
+cycle in this repo (a service whose build did not produce its own start entry; a Railway config
+nothing typechecks). Three duplicate ordered lists must stay in sync by hand, and nothing checks
+that they do. pnpm already resolves workspace build order topologically, so the chains are
+reproducing by hand something the tool does correctly -- but replacing them touches how production
+deploys are built, so it is written down here as a recommendation rather than done inside an import
+slice.
+
+**Six of the ten CI gates had never run.** The job died at step four, and locally I had only run
+`lint`, `typecheck`, `format:check` and the unit suites. All ten now pass, run in CI's own order
+(`test:integration` and `test:coverage` both need the package `dist` trees that `typecheck` builds,
+so running them against a wiped tree fails for a reason that has nothing to do with the code):
+`format:check`, `lint`, `typecheck`, `test:integration` (12 + 147 + 33), the migration-drift check
+(`No schema changes`), `test:coverage`, `build`, `check:bundle-budget`, `test:system` (126), and
+`test:system:persistence` (41). The DB-gated gates ran against a throwaway container on **55432**,
+never the dev database on 5432.
+
+### The entry point had no tests, and finding that found two more things
+
+`pnpm test:coverage` passed, but its per-file report showed `analyze.ts` at **0%** -- the import
+feature's only entry point, the function that threads arguments between all five stages, carried by
+the aggregate up to a passing 93.59%. It had only ever been exercised by probe scripts in a
+scratchpad directory, which is to say by nothing that survives.
+
+`analyze.test.ts` covers it by **round-tripping this package's own export**: `screenplayToDocx`
+produces real `.docx` bytes and the importer reads them back. That is both a composition test and a
+real workflow -- export a screenplay, edit it in Word, import it again. `analyze.ts` is now at 100%
+and the package aggregate rose to 96.32% statements / 94.09% branches.
+
+Writing it turned up two things:
+
+**Our own export did not round-trip its scene numbers.** WordprocessingML has no structural
+equivalent to FDX's `Number` attribute, so `documentXml.ts` appends the number as a trailing run --
+`INT. KITCHEN - DAY  (scene 12A)` -- deliberately, to avoid dropping it. Sound for export. But the
+importer only lifted a _leading_ number, which is what the two FDX converters emit, so exporting a
+numbered screenplay and importing it again welded `(scene 12A)` into the heading text permanently
+and left the field empty. Our own export was the one producer whose round trip we could not survive.
+`splitSceneNumber` now recognizes both positions, leading preferred; the trailing pattern requires
+the literal word `scene` so that a heading ending `(CONTINUOUS)` is untouched.
+
+**One of the new tests was wrong, and the type checker caught what vitest could not.** It passed
+`author: '...'` to a title page whose canonical field is `authors: string[]`. Vitest does not
+typecheck, so the test ran and failed with what looked like an export bug dropping the author line.
+It was not: the export never received an author. `tsc` names it exactly -- `TS2561 ... Did you mean
+to write 'authors'?` -- and the package's `include: ["src"]` covers test files, which was verified
+by reintroducing the error rather than assumed. Had that test been pushed as written, it would have
+been a second CI failure.
 
 ### What remains unverified or unbuilt
 

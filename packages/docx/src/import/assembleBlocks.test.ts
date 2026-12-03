@@ -50,6 +50,44 @@ describe('splitSceneNumber', () => {
     });
   });
 
+  it("lifts this package's own export convention, a trailing (scene N)", () => {
+    // `documentXml.ts` appends the number this way because WordprocessingML has no structural slot
+    // for it. Found by round-tripping our own export: before this, the suffix stayed welded into
+    // the heading text and the field came back empty.
+    expect(splitSceneNumber('INT. KITCHEN - DAY  (scene 12A)')).toEqual({
+      sceneNumber: '12A',
+      text: 'INT. KITCHEN - DAY',
+    });
+  });
+
+  it('prefers a leading number when a heading somehow carries both', () => {
+    expect(splitSceneNumber('7 INT. KITCHEN - DAY  (scene 12A)')).toEqual({
+      sceneNumber: '7',
+      text: 'INT. KITCHEN - DAY  (scene 12A)',
+    });
+  });
+
+  it('refuses a trailing number that would empty the text', () => {
+    expect(splitSceneNumber('(scene 12A)')).toEqual({
+      sceneNumber: undefined,
+      text: '(scene 12A)',
+    });
+  });
+
+  it('leaves an over-long trailing number in the text', () => {
+    const text = `INT. KITCHEN - DAY  (scene ${'9'.repeat(33)})`;
+    expect(splitSceneNumber(text)).toEqual({ sceneNumber: undefined, text });
+  });
+
+  it('does not treat an ordinary parenthetical ending as a scene number', () => {
+    // The literal word `scene` is what makes the trailing form recognizable; without it, a heading
+    // that merely ends in parentheses must be left alone.
+    expect(splitSceneNumber('INT. KITCHEN - DAY (CONTINUOUS)')).toEqual({
+      sceneNumber: undefined,
+      text: 'INT. KITCHEN - DAY (CONTINUOUS)',
+    });
+  });
+
   it('leaves an unnumbered heading alone', () => {
     expect(splitSceneNumber('INT. KITCHEN - DAY')).toEqual({
       sceneNumber: undefined,
