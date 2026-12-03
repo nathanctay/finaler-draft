@@ -391,6 +391,9 @@ importers:
       '@finaler-draft/xml-escape':
         specifier: workspace:*
         version: link:../xml-escape
+      '@finaler-draft/xml-parse':
+        specifier: workspace:*
+        version: link:../xml-parse
       fflate:
         specifier: 0.8.3
         version: 0.8.3
@@ -419,6 +422,9 @@ importers:
       '@finaler-draft/xml-escape':
         specifier: workspace:*
         version: link:../xml-escape
+      '@finaler-draft/xml-parse':
+        specifier: workspace:*
+        version: link:../xml-parse
     devDependencies:
       '@vitest/coverage-v8':
         specifier: 3.2.4
@@ -517,6 +523,15 @@ importers:
         version: 3.2.4(@types/debug@4.1.13)(@types/node@24.3.0)(jsdom@26.1.0)(lightningcss@1.33.0)(tsx@4.23.9)(yaml@2.9.0)
 
   packages/xml-escape:
+    devDependencies:
+      '@vitest/coverage-v8':
+        specifier: 3.2.4
+        version: 3.2.4(vitest@3.2.4(@types/debug@4.1.13)(@types/node@24.3.0)(jsdom@26.1.0)(lightningcss@1.33.0)(tsx@4.23.9)(yaml@2.9.0))
+      vitest:
+        specifier: 3.2.4
+        version: 3.2.4(@types/debug@4.1.13)(@types/node@24.3.0)(jsdom@26.1.0)(lightningcss@1.33.0)(tsx@4.23.9)(yaml@2.9.0)
+
+  packages/xml-parse:
     devDependencies:
       '@vitest/coverage-v8':
         specifier: 3.2.4
