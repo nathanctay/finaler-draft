@@ -115,6 +115,19 @@ function keepIfUsable(
   return { sceneNumber, text: remainder };
 }
 
+/**
+ * Collapses the newlines a `w:br` leaves in a paragraph's text (see `leadingOffset.ts`) into single
+ * spaces.
+ *
+ * A screenplay block is one line -- the canonical model has no soft break inside a block -- so a
+ * line break the author put inside one paragraph has to become something. A space keeps the words
+ * apart, which is the part that matters; the previous behaviour dropped the break entirely and ran
+ * the words together.
+ */
+function collapseBreaks(text: string): string {
+  return text.replace(/\s*\n\s*/g, ' ').trim();
+}
+
 export interface AssembleOptions {
   /** Injected so tests are deterministic; defaults to `crypto.randomUUID`. */
   readonly newId?: () => string;
@@ -169,7 +182,7 @@ export function assembleBlocks(
     }
 
     if (paragraph.element === 'scene_heading') {
-      const { sceneNumber, text } = splitSceneNumber(paragraph.text);
+      const { sceneNumber, text } = splitSceneNumber(collapseBreaks(paragraph.text));
       blocks.push({
         id: newId(),
         ...(sceneNumber === undefined ? {} : { sceneNumber }),
@@ -179,7 +192,7 @@ export function assembleBlocks(
       continue;
     }
 
-    blocks.push({ id: newId(), text: paragraph.text, type: paragraph.element });
+    blocks.push({ id: newId(), text: collapseBreaks(paragraph.text), type: paragraph.element });
   }
 
   return { blocks, flattenedDualDialogueParagraphs, nonBodyLines, truncated };

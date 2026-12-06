@@ -99,3 +99,14 @@ export {
   type AssembledBlock,
   type AssemblyResult,
 } from './assembleBlocks.js';
+
+export { assembleTitlePage, type AssembledTitlePage, type TitlePageAssembly } from './titlePage.js';
+
+export {
+  docxToScreenplay,
+  DocxImportError,
+  type DocxImportErrorCode,
+  type DocxImportOptions,
+  type DocxImportReport,
+  type DocxImportResult,
+} from './toScreenplay.js';
