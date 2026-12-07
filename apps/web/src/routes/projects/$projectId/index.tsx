@@ -12,6 +12,7 @@ import type {
   FdxUnknownType,
   FdxUnknownTypeResolutions,
 } from '@finaler-draft/fdx';
+import type { DocxImportReport } from '@finaler-draft/docx/import';
 import { RESOURCE_TITLE_MAX_LENGTH } from '@finaler-draft/config';
 import { AccountMenu } from '../../../accountMenu.js';
 import { api, MessageApiError, type ScreenplaySummary } from '../../../api.js';
@@ -50,7 +51,7 @@ function titleForImportedScreenplay(titlePageTitle: string | undefined, filename
   if (fromTitlePage !== undefined && fromTitlePage.length > 0) {
     return fromTitlePage.slice(0, MAX_CREATE_SCREENPLAY_TITLE_LENGTH);
   }
-  const fromFilename = filename.replace(/\.fdx$/i, '').trim();
+  const fromFilename = filename.replace(/\.(fdx|docx)$/i, '').trim();
   return fromFilename.length > 0
     ? fromFilename.slice(0, MAX_CREATE_SCREENPLAY_TITLE_LENGTH)
     : 'Untitled Screenplay';
@@ -83,6 +84,36 @@ function describeFdxImportFailure(code: string): string {
   }
 }
 
+/**
+ * A plain-language message for a Word import failure, read off `DocxImportError.code`
+ * (`@finaler-draft/docx`), exactly as `describeFdxImportFailure` does for the other format. The
+ * archive-level codes are kept distinct rather than collapsed into one "bad file" because they
+ * have different next steps: a file that is not a zip is the wrong file, while one whose parts are
+ * oversized or suspiciously compressed is a file this product will not open at all.
+ */
+function describeDocxImportFailure(code: string): string {
+  switch (code) {
+    case 'not_a_zip':
+      return 'That file is not a readable Word document. Choose a .docx file saved from Word, Google Docs, or Pages.';
+    case 'missing_document_part':
+      return 'That file is a zip archive but not a Word document, so there was nothing to import.';
+    case 'not_xml':
+      return 'That Word document is damaged and could not be read. Open it in Word and save it again.';
+    case 'doctype_rejected':
+      return 'That document contains document-type declarations this product does not accept. Open it in Word and save it again.';
+    case 'archive_too_large':
+    case 'too_large':
+      return 'That file is far larger than any real screenplay and was not imported.';
+    case 'part_too_large':
+    case 'suspicious_compression':
+      return 'That document is built in a way this product will not open. Open it in Word and save it again.';
+    case 'empty_result':
+      return 'That document did not contain any screenplay text to import.';
+    default:
+      return 'That file could not be imported.';
+  }
+}
+
 // Lazy, same reasoning as routes/projects/index.tsx's identical import: this dialog is only
 // needed once a writer actually hits the free-tier limit or opens it, not on every visit to this
 // page, so it stays out of this route's own eagerly-loaded chunk graph.
@@ -108,6 +139,10 @@ const FdxImportConfirmDialog = lazy(async () => ({
 // type at all, so this stays out of the eagerly-loaded graph exactly like its sibling above.
 const FdxUnknownTypesDialog = lazy(async () => ({
   default: (await import('../../../fdxUnknownTypesDialog.js')).FdxUnknownTypesDialog,
+}));
+// Lazy for the same reason as its FDX sibling: only needed once a writer has chosen a .docx.
+const DocxImportConfirmDialog = lazy(async () => ({
+  default: (await import('../../../docxImportConfirmDialog.js')).DocxImportConfirmDialog,
 }));
 
 /**
@@ -147,6 +182,42 @@ type PendingFdxImport = {
  */
 function fdxImportNeedsConfirmation(pending: PendingFdxImport): boolean {
   return pending.skipped.size > 0 || pending.opensReadOnly || pending.titlePageUnreadable;
+}
+
+/**
+ * A parsed Word import that has not been created server-side yet. Separate from
+ * `PendingFdxImport` because the two formats have genuinely different things to report (see
+ * `DocxImportConfirmDialog`'s own doc comment), and sharing one type would have meant a field
+ * that is always undefined for one of them.
+ */
+type PendingDocxImport = {
+  filename: string;
+  importedTitle: string;
+  report: DocxImportReport;
+  screenplay: Screenplay;
+};
+
+/**
+ * Whether a Word import has anything to tell the writer before it is created.
+ *
+ * Same rule as `fdxImportNeedsConfirmation`, and the same reason: a modal whose only content is
+ * "nothing went wrong" is friction between choosing a file and seeing the screenplay. The
+ * difference is what counts as worth saying -- for this format, any paragraph decided by
+ * indentation does, because that is the part of the import that can be wrong. In practice a
+ * document that labels its own styles (including one this product exported) imports with no
+ * dialog at all, and an unlabelled one always shows it.
+ *
+ * Derived from the report rather than a flag set at parse time, so a future field worth reporting
+ * cannot be added to the dialog while this predicate keeps saying there is nothing to show.
+ */
+function docxImportNeedsConfirmation(report: DocxImportReport): boolean {
+  return (
+    report.inferredFromPosition > 0 ||
+    report.flattenedDualDialogueParagraphs > 0 ||
+    report.unplacedTitlePageLines.length > 0 ||
+    report.unknownStyles.size > 0 ||
+    report.truncated
+  );
 }
 
 async function buildPendingImport(
@@ -366,6 +437,10 @@ function ProjectPage() {
     file: File;
     unknownTypes: readonly FdxUnknownType[];
   }>();
+  // The Word import's own confirmation slot. A separate slot from `pendingImport` rather than a
+  // shared one holding either format: the two dialogs take different props, and one slot would
+  // mean a discriminant plus a cast at every read for no gain.
+  const [pendingDocxImport, setPendingDocxImport] = useState<PendingDocxImport>();
 
   async function parseFdxFile(file: File, resolutions?: FdxUnknownTypeResolutions) {
     const text = await file.text();
@@ -425,6 +500,63 @@ function ProjectPage() {
     onSuccess: handleParsedFdxOutcome,
     onError: handleFdxParseError,
   });
+
+  async function parseDocxFile(file: File): Promise<PendingDocxImport> {
+    // `arrayBuffer()`, not `text()`: a .docx is a zip, and decoding it as text would corrupt it.
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    // Yields one tick so "Importing…" has painted before the synchronous unzip-and-parse runs,
+    // for the same reason `parseFdxFile` does it. Dynamic import for the same reason too:
+    // `@finaler-draft/docx/import` must stay out of this route's eagerly-loaded chunk
+    // (`pnpm check:bundle-budget`), exactly as App.tsx already lazily imports the export half.
+    // The `/import` subpath is a separate entry point from the package root, so a page that only
+    // exports a screenplay never pulls the unzip-and-classify code in at all.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const { docxToScreenplay, DocxImportError } = await import('@finaler-draft/docx/import');
+    // The filename-derived label doubles as the title page's fallback title: a document with no
+    // title page still gets one (the owner's instruction), and an untitled title page would read as
+    // a missing feature rather than a faithful import. A document that *does* name its own title
+    // keeps it -- the fallback only fills a gap.
+    const fallbackTitle = titleForImportedScreenplay(undefined, file.name);
+    let result;
+    try {
+      result = docxToScreenplay(bytes, { fallbackTitle });
+    } catch (error) {
+      // `instanceof` holds across the dynamic import because ES modules are singletons, so this is
+      // the same class object `docxToScreenplay` threw.
+      throw error instanceof DocxImportError
+        ? new Error(describeDocxImportFailure(error.code))
+        : error;
+    }
+    return {
+      filename: file.name,
+      /*
+       * The *working label* in the project list, kept deliberately separate from the title page's
+       * own title -- this product treats those as two different things (a working label versus the
+       * film's title), so the label stays filename-derived even when the document supplied a title.
+       * A writer who renames one has not renamed the other.
+       */
+      importedTitle: fallbackTitle,
+      report: result.report,
+      screenplay: result.screenplay,
+    };
+  }
+
+  const parseDocx = useMutation({
+    mutationFn: (file: File) => parseDocxFile(file),
+    onSuccess: (pending) => {
+      // Same rule as the FDX path: nothing to report means nothing to confirm, so a clean document
+      // is created and opened without a dialog ever mounting.
+      if (!docxImportNeedsConfirmation(pending.report)) {
+        commitImport.mutate(pending);
+        return;
+      }
+      setPendingDocxImport(pending);
+    },
+    onError: (error: unknown) => {
+      setPendingDocxImport(undefined);
+      setImportError(error instanceof Error ? error.message : 'That file could not be imported.');
+    },
+  });
   // The second half of Task 2's flow: reached only from `FdxUnknownTypesDialog`'s own "Continue"
   // button, once the writer has supplied a decision for every type the first parse reported. A
   // completely separate mutation from `parseFdx` above (not a re-`mutate()` of it) for the same
@@ -450,13 +582,18 @@ function ProjectPage() {
     // `handleParsedFdxOutcome`): a mutation that read the state would require setting it first,
     // which is exactly the dialog-opening step a clean import is supposed to skip. It also drops
     // the "no pending import" guard the state-reading version needed.
-    mutationFn: async (pending: PendingFdxImport) =>
+    // Typed structurally rather than as `PendingFdxImport`, so the Word import commits through
+    // this same mutation: creating a screenplay from an import is one act, and a second mutation
+    // would be a second place for the 402 handling, the cache invalidation and the navigation to
+    // drift out of agreement.
+    mutationFn: async (pending: { importedTitle: string; screenplay: Screenplay }) =>
       api.createScreenplay(projectId, pending.importedTitle, {
         ...pending.screenplay,
         title: pending.importedTitle,
       }),
     onSuccess: (script) => {
       setPendingImport(undefined);
+      setPendingDocxImport(undefined);
       void queryClient.invalidateQueries({ queryKey: ['screenplays', projectId] });
       return router.navigate({
         to: '/projects/$projectId/screenplays/$screenplayId',
@@ -468,6 +605,7 @@ function ProjectPage() {
       // own banner/error pattern, exactly as "New screenplay"'s identical failure already does,
       // rather than leaving a stale confirmation dialog open over it.
       setPendingImport(undefined);
+      setPendingDocxImport(undefined);
       if (error instanceof MessageApiError && error.status === 402) {
         setImportLimitMessage(error.serverMessage);
         return;
@@ -480,7 +618,11 @@ function ProjectPage() {
   // synchronous parse, the second parse that follows a Task 2 unknown-type resolution, and the
   // create request that follows a confirmation. Derived once here rather than repeated at each
   // use, so the trigger's `disabled` and its label can never disagree.
-  const importBusy = parseFdx.isPending || resolveUnknownTypes.isPending || commitImport.isPending;
+  const importBusy =
+    parseFdx.isPending ||
+    parseDocx.isPending ||
+    resolveUnknownTypes.isPending ||
+    commitImport.isPending;
 
   function handleRestored(screenplayId: string) {
     setDeletedScreenplays((current) =>
@@ -540,7 +682,10 @@ function ProjectPage() {
           <CreateScreenplaySplitButton
             arrowLabel={importBusy ? 'Importing…' : 'Import a screenplay'}
             importDisabled={importBusy}
-            items={[{ label: 'Import FDX…', onSelect: () => fileInputRef.current?.click() }]}
+            items={[
+              { label: 'Import FDX…', onSelect: () => fileInputRef.current?.click() },
+              { label: 'Import DOCX…', onSelect: () => fileInputRef.current?.click() },
+            ]}
             primaryLabel="New screenplay"
           />
           {/* Hidden, triggered by the menu item above -- the standard pattern for a styleable
@@ -551,7 +696,7 @@ function ProjectPage() {
               role)`) for both -- creating a screenplay by import is the same act as creating one
               by hand, so there is exactly one authorization rule to keep in sync with, not two. */}
           <input
-            accept=".fdx"
+            accept=".fdx,.docx"
             aria-hidden="true"
             onChange={(event) => {
               const file = event.target.files?.[0];
@@ -563,6 +708,19 @@ function ProjectPage() {
               setImportError(undefined);
               setImportLimitMessage(undefined);
               setPendingUnknownTypes(undefined);
+              setPendingDocxImport(undefined);
+              /*
+               * Dispatched on the filename rather than on which menu item was clicked, and on the
+               * file's `type` not at all. Both menu items open the same picker, so a writer who
+               * chooses "Import Word…" and then picks a .fdx gets the FDX importer -- the file
+               * they chose is better evidence of intent than the menu item they passed through.
+               * `file.type` is unreliable for .docx (empty on some platforms, and plain
+               * `application/zip` on others), so the extension is what decides.
+               */
+              if (/\.docx$/i.test(file.name)) {
+                parseDocx.mutate(file);
+                return;
+              }
               parseFdx.mutate(file);
             }}
             ref={fileInputRef}
@@ -629,6 +787,28 @@ function ProjectPage() {
         {/* Rendered only while `pendingImport` is set, which is what makes "cancelling creates no
             screenplay" structural: `onCancel` clears that state and nothing else, and `onConfirm`
             is the only path to `commitImport` and therefore to `api.createScreenplay`. */}
+        {/* Rendered only while `pendingDocxImport` is set, which is what makes "cancelling
+            creates no screenplay" structural here too: `onCancel` clears the state and calls
+            nothing. Mutually exclusive with the FDX dialogs in practice -- one file is one
+            format -- and the picker clears all three slots before every parse. */}
+        {pendingDocxImport !== undefined && (
+          <Suspense fallback={null}>
+            <DocxImportConfirmDialog
+              blockCount={pendingDocxImport.report.blockCount}
+              filename={pendingDocxImport.filename}
+              flattenedDualDialogueParagraphs={
+                pendingDocxImport.report.flattenedDualDialogueParagraphs
+              }
+              inferredFromPosition={pendingDocxImport.report.inferredFromPosition}
+              titlePageFields={pendingDocxImport.report.titlePageFields}
+              onCancel={() => setPendingDocxImport(undefined)}
+              onConfirm={() => commitImport.mutate(pendingDocxImport)}
+              truncated={pendingDocxImport.report.truncated}
+              unknownStyles={pendingDocxImport.report.unknownStyles}
+              unplacedTitlePageLines={pendingDocxImport.report.unplacedTitlePageLines}
+            />
+          </Suspense>
+        )}
         {pendingImport !== undefined && (
           <Suspense fallback={null}>
             <FdxImportConfirmDialog

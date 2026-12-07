@@ -239,6 +239,22 @@ export function measureLeadingOffset(
   for (const run of paragraph.runs) {
     if (leadingDone) {
       if (run.kind === 'text' && run.text !== undefined) text += run.text;
+      /*
+       * `w:br` and `w:cr` are line breaks *inside* one paragraph (ECMA-376 section 17.3.3.1), and
+       * they now contribute a newline rather than nothing.
+       *
+       * **Dropping them silently ran words together**, which a round trip of this package's own
+       * export exposed: a title page's contact block is written as one paragraph with `w:br`
+       * between its lines (see `documentXml.ts`'s `renderContactParagraph`, which chose `w:br`
+       * deliberately over embedded newlines), and it came back as
+       * `"Ada Lovelace555 Example Stada@example.com"` -- three fields welded together with no
+       * separator left to recover them by.
+       *
+       * This reports what the document says; each consumer normalizes for its own model. The title
+       * page splits on it, because `contact` is genuinely a list of lines. `assembleBlocks`
+       * collapses it, because a screenplay block is one line.
+       */
+      if (run.kind === 'break') text += '\n';
       continue;
     }
     if (run.kind === 'tab') {
