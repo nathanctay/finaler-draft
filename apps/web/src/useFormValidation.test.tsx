@@ -1,4 +1,5 @@
 import { act, fireEvent, render, renderHook, screen } from '@testing-library/react';
+import { useState } from 'react';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { describedBy, useFormValidation } from './useFormValidation.js';
@@ -118,6 +119,52 @@ describe('useFormValidation', () => {
     expect(result.current.fields.title.showError).toBe(false);
   });
 
+  it('reset also clears dirtiness, so a later bare blur does not reveal an error', () => {
+    /*
+     * The latent half of the owner's reported defect. `reset` used to clear `touched` and
+     * `submitAttempted` and leave `dirtyRef` set, which is monotonic for the mount by design -- so
+     * the very next blur on a field the writer had not touched since the reset satisfied
+     * `touched && dirty` and revealed the error. That is exactly the "blur alone is not enough"
+     * case the dirty requirement exists to prevent, deferred past a reset rather than fixed.
+     *
+     * The sequence below is a form's real one: the writer edits a field, it is submitted
+     * successfully, the caller blanks the field and resets, and then focus moves away from the
+     * blank field for any unrelated reason.
+     */
+    const { rerender, result } = renderHook(
+      ({ value }) => useFormValidation({ title: titleSchema }, { title: value }),
+      { initialProps: { value: '' } },
+    );
+    rerender({ value: 'Draft' });
+    act(() => {
+      result.current.validateOnSubmit();
+    });
+
+    // The caller's own post-success work: blank the field, end the session.
+    rerender({ value: '' });
+    act(() => result.current.reset());
+    expect(result.current.fields.title.showError).toBe(false);
+
+    act(() => result.current.fields.title.inputProps.onBlur());
+    rerender({ value: '' });
+    expect(result.current.fields.title.showError).toBe(false);
+  });
+
+  it('after a reset, a fresh edit-then-blur still reveals the error', () => {
+    // The other direction: clearing dirtiness must not make the hook permanently quiet. A writer
+    // who starts a second attempt and leaves the field blank is owed the message again.
+    const { rerender, result } = renderHook(
+      ({ value }) => useFormValidation({ title: titleSchema }, { title: value }),
+      { initialProps: { value: 'Draft' } },
+    );
+    act(() => result.current.reset());
+
+    rerender({ value: '' });
+    act(() => result.current.fields.title.inputProps.onBlur());
+    rerender({ value: '' });
+    expect(result.current.fields.title.showError).toBe(true);
+  });
+
   it('does not require hooks to run in a fixed loop: a field set that differs between renders is fine', () => {
     // `routes/sign-in.tsx` has four field keys in sign-up mode and two in sign-in mode on the same
     // mounted component. This is not calling a hook conditionally -- `useFormValidation` itself is
@@ -161,6 +208,56 @@ describe('useFormValidation', () => {
       </form>
     );
   }
+
+  /**
+   * The real shape of the owner's reported defect, which `renderHook` cannot reproduce: a caller
+   * blanks its field and resets **in the same handler**, so React commits both in one render. That
+   * render is the one where `previousValuesRef` still holds the pre-reset value, so without
+   * clearing it the hook compares the caller's own blanking against it, marks the field dirty
+   * again, and the next bare blur reveals an error for a field the writer just succeeded with.
+   *
+   * Rerendering before the reset -- which an earlier version of this test did -- hides that
+   * entirely, because the value is already blank by the time `reset` runs. A mutation check caught
+   * it: deleting the `previousValuesRef` clear left that version passing.
+   */
+  function SuccessfulSubmitProbe() {
+    const [title, setTitle] = useState('Draft');
+    const { fields, reset, validateOnSubmit } = useFormValidation(
+      { title: titleSchema },
+      { title },
+    );
+    return (
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!validateOnSubmit()) return;
+          // Exactly what `routes/projects/index.tsx` and `sharingDialog.tsx` do on success.
+          setTitle('');
+          reset();
+        }}
+      >
+        <input
+          aria-label="Title"
+          onChange={() => undefined}
+          value={title}
+          {...fields.title.inputProps}
+        />
+        {fields.title.showError && <p {...fields.title.errorProps}>{fields.title.error}</p>}
+        <button type="submit">Submit</button>
+      </form>
+    );
+  }
+
+  it('shows nothing after a successful submit blanks the field and resets in one commit', () => {
+    render(<SuccessfulSubmitProbe />);
+    fireEvent.submit(screen.getByRole('button', { name: 'Submit' }).closest('form')!);
+    expect(screen.getByLabelText('Title')).toHaveValue('');
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    // Focus leaving the now-blank field must stay quiet: the writer has not touched it since.
+    fireEvent.blur(screen.getByLabelText('Title'));
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
 
   it('focuses the first invalid field, in schema-declaration order, on a failed submit', () => {
     render(<FocusProbe />);

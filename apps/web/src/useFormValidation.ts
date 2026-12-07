@@ -107,11 +107,26 @@ export interface UseFormValidationResult<Name extends string> {
    * valid; when it is not, every field's error becomes visible and the first invalid field is
    * focused, and the caller must return without submitting. */
   readonly validateOnSubmit: () => boolean;
-  /** Clears every field back to "nothing touched, nothing submitted" -- for a caller that reuses
+  /**
+   * Clears every field back to "nothing touched, nothing submitted" -- for a caller that reuses
    * one mounted form for more than one logical session, the way `routes/sign-in.tsx`'s own
    * `switchMode` reuses one `SignInPage` for both sign-in and sign-up. Without this, a validation
    * state left over from an abandoned sign-up attempt would still be showing once the writer
-   * switched back to it, describing fields that had just been reset to blank. */
+   * switched back to it, describing fields that had just been reset to blank.
+   *
+   * **A caller that blanks its own fields after a successful submission must call this**, and the
+   * owner reported what happens otherwise: create a project with no title (error shown), then type
+   * one and create it successfully -- the field is emptied, the form is still in its
+   * submit-attempted state, so the now-blank field fails its not-blank rule again and
+   * "Enter a title." is on screen the whole way through. The writer cannot tell that second message
+   * apart from the first and reads it as an error that will not clear.
+   *
+   * This cannot be inferred inside the hook. "The value became empty" is also what happens when a
+   * writer deletes their own input, and that case *must* still show the error -- it is the tested
+   * "a writer who edits a required field down to empty and tabs past it has declared themselves
+   * done with it" rule. Only the caller knows which of the two just happened, so only the caller
+   * can say. `useFormValidation.test.tsx` has a test per form that asserts it does.
+   */
   readonly reset: () => void;
 }
 
@@ -193,6 +208,20 @@ export function useFormValidation<Name extends string>(
   function reset(): void {
     setTouched(new Set());
     setSubmitAttempted(false);
+    /*
+     * **`dirtyRef` has to clear too, and leaving it set was a latent defect.** Dirtiness is
+     * monotonic for a mount by design (see `dirtyRef`'s own comment), which is right *within* one
+     * logical session and wrong across the boundary `reset` draws. With it left set, the very next
+     * bare blur on a field the writer has not touched since the reset would reveal its error --
+     * exactly the "blur alone is not enough" case the `dirty` requirement exists to prevent, simply
+     * deferred past a reset.
+     *
+     * `previousValuesRef` clears with it, so the render after a reset does not compare the caller's
+     * freshly-blanked values against the pre-reset ones and immediately mark every field dirty
+     * again. That first render is treated as a field's first render, which is what it now is.
+     */
+    dirtyRef.current = new Set();
+    previousValuesRef.current = {};
   }
 
   return { fields, reset, validateOnSubmit };

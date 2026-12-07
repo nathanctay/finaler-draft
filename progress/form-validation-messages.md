@@ -153,3 +153,96 @@ The contrast mutation first appeared to pass -- both runs green. The spec had no
 script" and **exits 0**. A missing script is indistinguishable from a passing suite by exit code
 alone. The real runner is root `pnpm test:system` (`pnpm build && playwright test`). Always confirm
 a suite reported a test count before reading its exit code as a pass.
+
+## Follow-up: a message that would not go away
+
+The owner's report, a slice later: _"the error messages we added before. They work great, but they
+don't go away once a successful action is made. For example, I don't enter a project name and it
+displays the error. I then enter a project name and successfully create it, but the error does not
+go away. It just stays there. I assume all the other errors are the same."_
+
+### What was actually happening
+
+The message on screen at the end was **not** the stale one -- it was a new one, which is exactly why
+it read as a message that would not clear.
+
+`useFormValidation` recomputes `error` from the current value on every render, so a field cannot keep
+showing a message about a problem it no longer has; that part worked. What persists is
+`submitAttempted`, and it is sticky for the life of the mount. So the sequence is:
+
+1. Submit blank. `submitAttempted` becomes true, `Enter a title.` appears. Correct.
+2. Type a title. `error` becomes `undefined`, the message goes. Correct.
+3. Submit. It succeeds, and `onSuccess` does `setTitle('')`.
+4. The field is now blank **and the form is still submit-attempted**, so it fails its own not-blank
+   rule again and `Enter a title.` is rendered a second time.
+
+The writer sees the same sentence throughout and has no way to tell those two messages apart.
+
+### Why the hook cannot infer this on its own
+
+"The value became empty" is also precisely what happens when a writer deletes their own input, and
+that case _must_ still show the error -- it is this module's tested rule that "a writer who edits a
+required field down to empty and tabs past it has declared themselves done with it." The two are
+indistinguishable from inside the hook. Only the caller knows which just happened, so the contract
+is that **a caller which blanks its own fields after a successful submission calls `reset()`**, now
+documented on `reset` itself with this report as the reason.
+
+### The owner's "I assume all the other errors are the same" was worth checking rather than assuming
+
+It is not all of them. Eleven forms use the hook; the defect needs two conditions -- the form blanks
+its own field on success **and** stays mounted -- and only two forms have both:
+
+| form                                   | after a successful submit      | affected |
+| -------------------------------------- | ------------------------------ | -------- |
+| `routes/projects/index.tsx` (create)   | `setTitle('')`, stays mounted  | **yes**  |
+| `sharingDialog.tsx` (invite)           | `setEmail('')`, stays mounted  | **yes**  |
+| `renameDialog.tsx`                     | `onClose()` -- unmounts        | no       |
+| `namedRevisionDialog.tsx`              | `onClose()` -- unmounts        | no       |
+| `feedbackDialog.tsx`                   | `onClose()` -- unmounts        | no       |
+| `routes/projects/$projectId/index.tsx` | navigates to the editor        | no       |
+| `routes/forgot-password.tsx`           | renders a confirmation instead | no       |
+| `routes/reset-password.tsx`            | renders a confirmation instead | no       |
+| `routes/account/index.tsx`             | already called `reset()`       | no       |
+| `routes/sign-in.tsx`                   | already called `reset()`       | no       |
+
+The two affected forms now call `reset()`, each with a test that fails without it.
+
+**The sharing dialog reaches the defect by a different route**, which is why its test is not a copy
+of the other one: its Invite button is `disabled` while the address is invalid, so a writer cannot
+submit it blank at all. One _successful_ invite supplies both conditions by itself -- it marks the
+row submit-attempted and then empties the field. The first version of that test opened with a blank
+submit, copied from the project form, and failed because the click did nothing.
+
+### A latent defect in `reset` itself
+
+`reset` cleared `touched` and `submitAttempted` and left `dirtyRef` alone. Dirtiness is monotonic for
+a mount by design, which is right _within_ a logical session and wrong across the boundary `reset`
+draws: the next bare blur on a field the writer had not touched since the reset satisfied
+`touched && dirty` and revealed the error -- the "blur alone is not enough" case the dirty
+requirement exists to prevent, deferred past a reset rather than fixed. `reset` now clears both
+`dirtyRef` and `previousValuesRef`.
+
+### Mutations
+
+| mutation                                            | result     |
+| --------------------------------------------------- | ---------- |
+| `reset` stops clearing `submitAttempted`            | caught (4) |
+| `reset` stops clearing `touched`                    | caught (1) |
+| `reset` stops clearing `dirtyRef`                   | caught (1) |
+| `reset` stops clearing `previousValuesRef`          | caught (1) |
+| `routes/projects/index.tsx` stops calling `reset()` | caught (1) |
+| `sharingDialog.tsx` stops calling `reset()`         | caught (1) |
+
+**The `previousValuesRef` mutation survived the first time**, and the reason is worth keeping. That
+line only matters when the caller blanks the value and resets **in the same commit** -- which is what
+a real `onSuccess` does. The test that was supposed to cover it rerendered with the blank value
+_before_ calling `reset`, so the value was already blank by the time the ref mattered. Replaced with
+a small real component whose submit handler does `setTitle('')` and `reset()` together, the way both
+affected forms do; `renderHook` cannot express that batching.
+
+### One trap worth recording, again
+
+The first run of the new project-form test reported `Tests no tests` and exit 1 -- not a failure, a
+suite that never ran. This was a fresh worktree, and `apps/web`'s tests need the workspace packages
+built (`Failed to resolve entry for package "@finaler-draft/config"`). `pnpm build:packages` first.
+Same lesson as the `test:e2e` trap above: confirm a test count before reading an exit code.

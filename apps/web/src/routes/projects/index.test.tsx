@@ -5,6 +5,7 @@ import { RESOURCE_TITLE_MAX_LENGTH } from '@finaler-draft/config';
 import type { SessionUser } from '../../api.js';
 import {
   entitlementSnapshot,
+  fakeJsonResponse,
   fetchMock,
   invalidateQueries,
   projectId,
@@ -180,6 +181,43 @@ describe('projects page', () => {
       fireEvent.submit(input.closest('form')!);
       expect(input).toHaveFocus();
       expect(input).toHaveAttribute('aria-invalid', 'true');
+    });
+
+    /**
+     * **The owner's second report on this form**, in their own sequence: *"I don't enter a project
+     * name and it displays the error. I then enter a project name and successfully create it, but
+     * the error does not go away. It just stays there."*
+     *
+     * The message is not actually the stale one -- it is a *new* one, which is why it looked like a
+     * message that would not clear. A successful create empties the field (`setTitle('')`), and the
+     * form is still in its "a submit has been attempted" state, so the now-blank field immediately
+     * fails its own not-blank rule again. The writer sees "Enter a title." the whole way through and
+     * has no way to tell those two messages apart.
+     *
+     * A successful submission ends the logical session the submit attempt belonged to, so the
+     * validation state has to end with it.
+     */
+    it('stops showing "Enter a title." after a successful create empties the field', async () => {
+      const user = userEvent.setup();
+      fetchMock.mockImplementation(async (path, init) => {
+        if (path === '/api/projects' && init?.method === 'POST') {
+          return fakeJsonResponse({ id: projectId, role: 'owner', title: 'Feature' });
+        }
+        return fakeJsonResponse([]);
+      });
+      render(<ProjectsPage />);
+      const input = screen.getByLabelText('New project title');
+
+      // The blank submit that puts the form into its submit-attempted state.
+      fireEvent.submit(input.closest('form')!);
+      expect(screen.getByRole('alert')).toHaveTextContent('Enter a title.');
+
+      await user.type(input, 'Feature');
+      fireEvent.submit(input.closest('form')!);
+
+      await vi.waitFor(() => expect(input).toHaveValue(''));
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(input).toHaveAttribute('aria-invalid', 'false');
     });
 
     it('rejects a title whose trimmed length exceeds RESOURCE_TITLE_MAX_LENGTH', () => {

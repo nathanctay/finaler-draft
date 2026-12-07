@@ -56,7 +56,11 @@ export function SharingDialog({
   // legitimate request, and each needs its own sentence rather than a shared failure banner.
   const [notice, setNotice] = useState<string>();
   const [actionError, setActionError] = useState<string>();
-  const { fields, validateOnSubmit } = useFormValidation({ email: emailFieldSchema }, { email });
+  const {
+    fields,
+    reset: resetInviteValidation,
+    validateOnSubmit,
+  } = useFormValidation({ email: emailFieldSchema }, { email });
 
   // Keyed on the scope so a dialog opened for a project and one opened for a screenplay never share
   // a cache entry. Stringified rather than spread into the key array because the shape differs
@@ -137,6 +141,10 @@ export function SharingDialog({
           : `${result.invitation.email} already had an invitation here — it has been updated to ${result.invitation.role}.`,
       );
       setEmail('');
+      // Same reason as the project-creation form: this dialog stays mounted after a successful
+      // invite, so a blank email field left in its submit-attempted state would immediately show
+      // "Enter an email address." for an address that was just invited.
+      resetInviteValidation();
       await refresh();
     },
     onError: (error: unknown) => {
