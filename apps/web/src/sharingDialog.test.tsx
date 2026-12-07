@@ -332,6 +332,41 @@ describe('the sharing dialog', () => {
     );
   });
 
+  /**
+   * The same defect the owner reported on the project-creation form, in the one other place with
+   * this shape: a form that blanks its own field after a successful submission while staying
+   * mounted. The invite field is emptied so the next address can be typed, and without ending the
+   * submit attempt that validated the last one, the blank field immediately fails its not-blank
+   * rule and reads as an invite that errored.
+   */
+  it('stops showing "Enter an email address." after a successful invite empties the field', async () => {
+    const user = userEvent.setup();
+    setSharingData({ members: [], invitations: [] }, 'screenplay');
+    respondWith({ outcome: 'invited', created: true, invitation: sharingView.invitations[0] });
+    render(
+      <SharingDialog
+        onClose={vi.fn()}
+        scope={{ kind: 'screenplay', screenplayId }}
+        title="Act One"
+      />,
+    );
+    const input = screen.getByLabelText('Invite by email address');
+
+    /*
+     * No blank submit here, unlike the project form's version of this test: the Invite button is
+     * `disabled` while the address is invalid, so a writer cannot submit this row blank at all. One
+     * *successful* invite is the whole setup -- it is what both marks the row submit-attempted and
+     * then empties the field, which is the pair of conditions that produced the error.
+     */
+    await user.type(input, 'invitee@example.test');
+    await user.click(screen.getByRole('button', { name: 'Invite' }));
+    await screen.findByText(/Invitation sent to/);
+
+    await vi.waitFor(() => expect(input).toHaveValue(''));
+    expect(screen.queryByText('Enter an email address.')).toBeNull();
+    expect(input).toHaveAttribute('aria-invalid', 'false');
+  });
+
   it('shows the server’s own refusal message when an invite is rejected outright', async () => {
     const user = userEvent.setup();
     setSharingData({ members: [], invitations: [] });

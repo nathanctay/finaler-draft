@@ -227,10 +227,11 @@ function ProjectsPage() {
   // is the identical rule `createProjectInput`'s server-side `projectTitle` enforces
   // (`apps/api/src/projects.ts`), read from the shared `@finaler-draft/config` constant that
   // schema uses -- see `formFieldSchemas.ts`'s own top comment.
-  const { fields: createFields, validateOnSubmit: validateCreate } = useFormValidation(
-    { title: titleFieldSchema },
-    { title },
-  );
+  const {
+    fields: createFields,
+    reset: resetCreateValidation,
+    validateOnSubmit: validateCreate,
+  } = useFormValidation({ title: titleFieldSchema }, { title });
   // id -> title captured at the moment of deletion. Deliberately not cleared by invalidating
   // the `['projects']` query on delete -- see the module comment on DeletedRow and the scope's
   // "what happens when the affordance goes away" requirement. It persists until Undo succeeds
@@ -296,6 +297,11 @@ function ProjectsPage() {
     mutationFn: () => api.createProject(title),
     onSuccess: () => {
       setTitle('');
+      // Emptying the field ends the submit attempt that validated it. Without this the blank field
+      // immediately fails its own not-blank rule and the writer is shown "Enter a title." for a
+      // title they just successfully used -- the owner's reported defect. See `reset`'s own doc
+      // comment in `useFormValidation.ts`.
+      resetCreateValidation();
       return queryClient.invalidateQueries({ queryKey: ['projects'] });
     },
   });
