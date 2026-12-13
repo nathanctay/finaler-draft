@@ -101,30 +101,56 @@ describe('readDocxParts', () => {
     }
   });
 
-  it('refuses a part whose declared inflated size exceeds the per-part limit', () => {
-    // Checked ahead of the ratio guard, so this pins the per-part bound on its own.
-    const huge = zipSync({ [DOCUMENT_PART]: new Uint8Array(MAX_PART_BYTES + 1) });
-    try {
-      readDocxParts(huge);
-      expect.unreachable('should have thrown');
-    } catch (error) {
-      expect((error as DocxArchiveError).code).toBe('part_too_large');
-    }
-  });
+  /*
+   * **These two tests are slow by construction, and need a timeout above the 5s default.**
+   *
+   * The guard reads an entry's *declared* `originalSize` out of the zip header, so a fixture that
+   * exercises it has to genuinely declare more than `MAX_PART_BYTES` -- 64 MB. There is no cheaper
+   * way to build one: a stored (uncompressed) entry that large would trip `MAX_ARCHIVE_BYTES`
+   * first and the test would pass for the wrong reason, and forging the header's size fields would
+   * trade a slow test for one no reviewer can check.
+   *
+   * Measured, not guessed: 3307ms and 3313ms on an idle developer machine under `--coverage`, which
+   * is 66% of the default 5000ms budget. Raw `zipSync` of the same buffer is ~700ms, so the rest is
+   * v8 coverage instrumentation. On a two-core CI runner with four package suites in parallel, that
+   * margin is gone -- these two tests timed out on `main` in run 48202400821 and again on the
+   * error-logging branch, in a package neither change touched. The default is simply the wrong
+   * budget for this fixture; it was passing on hardware luck.
+   */
+  const HEAVY_FIXTURE_TIMEOUT_MS = 30_000;
 
-  it('never even considers an entry it does not want, however large that entry is', () => {
-    /*
-     * The filter rejects by name *before* any size or ratio check, so an enormous embedded font or
-     * image is irrelevant rather than fatal -- and is never decompressed. Asserting success here is
-     * what catches a filter that stopped filtering: with the name check removed, this archive's
-     * unrelated entry trips the per-part guard and the call throws.
-     */
-    const withHugeExtra = zipSync({
-      [DOCUMENT_PART]: strToU8('<w:document/>'),
-      'word/media/enormous.bin': new Uint8Array(MAX_PART_BYTES + 1),
-    });
-    expect(readDocxParts(withHugeExtra).document).toBe('<w:document/>');
-  });
+  it(
+    'refuses a part whose declared inflated size exceeds the per-part limit',
+    () => {
+      // Checked ahead of the ratio guard, so this pins the per-part bound on its own.
+      const huge = zipSync({ [DOCUMENT_PART]: new Uint8Array(MAX_PART_BYTES + 1) });
+      try {
+        readDocxParts(huge);
+        expect.unreachable('should have thrown');
+      } catch (error) {
+        expect((error as DocxArchiveError).code).toBe('part_too_large');
+      }
+    },
+    HEAVY_FIXTURE_TIMEOUT_MS,
+  );
+
+  it(
+    'never even considers an entry it does not want, however large that entry is',
+    () => {
+      /*
+       * The filter rejects by name *before* any size or ratio check, so an enormous embedded font
+       * or image is irrelevant rather than fatal -- and is never decompressed. Asserting success
+       * here is what catches a filter that stopped filtering: with the name check removed, this
+       * archive's unrelated entry trips the per-part guard and the call throws.
+       */
+      const withHugeExtra = zipSync({
+        [DOCUMENT_PART]: strToU8('<w:document/>'),
+        'word/media/enormous.bin': new Uint8Array(MAX_PART_BYTES + 1),
+      });
+      expect(readDocxParts(withHugeExtra).document).toBe('<w:document/>');
+    },
+    HEAVY_FIXTURE_TIMEOUT_MS,
+  );
 
   it('accepts the compression ratio ordinary XML achieves', () => {
     // Real samples sit near 10:1, far under the limit. A bound tight enough to catch a bomb but
