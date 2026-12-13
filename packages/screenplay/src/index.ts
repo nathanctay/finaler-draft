@@ -491,7 +491,15 @@ export function deriveCharacters(blocks: readonly ScreenplayBlock[]): DerivedCha
   return order.map((name) => {
     const entry = entriesByName.get(name);
     if (!entry) {
-      throw new Error(`deriveCharacters: missing entry for '${name}'; this is a derivation bug.`);
+      /*
+       * The character's own name is deliberately **not** interpolated here. A character name is the
+       * writer's content, and this project's rule is that screenplay text must not reach the logs
+       * -- an error message is logged by `apps/api`'s error handler, so a message is a log surface.
+       * Nothing is lost diagnostically: this is an invariant failure inside this function's own
+       * bookkeeping (`order` and `entriesByName` are built from the same blocks a few lines above),
+       * so it is deterministic for a given screenplay and the name would not narrow the cause.
+       */
+      throw new Error('deriveCharacters: an ordered name has no entry; this is a derivation bug.');
     }
     return {
       name,

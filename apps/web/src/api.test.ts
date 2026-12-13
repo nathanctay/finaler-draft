@@ -360,7 +360,17 @@ describe('API client', () => {
     await api.signOut();
     await api.createProject('Feature');
 
-    expect(fetchMock.mock.calls[0]?.[1]).not.toHaveProperty('headers');
+    /*
+     * Asserts the *absence of content-type*, not the absence of a headers object.
+     *
+     * The original asserted `not.toHaveProperty('headers')`, which was equivalent while
+     * `request()` had nothing to send on a bodyless call. It now always sends `x-client-route`
+     * (`clientRoute.ts`), so a bodyless request legitimately carries headers -- and this test's own
+     * stated subject, content-type, is unaffected. Asserting the field rather than the container
+     * says what this test actually means.
+     */
+    const bodylessHeaders = (fetchMock.mock.calls[0]?.[1]?.headers ?? {}) as Record<string, string>;
+    expect(bodylessHeaders['content-type']).toBeUndefined();
     expect(fetchMock.mock.calls[1]?.[1]).toMatchObject({
       headers: { 'content-type': 'application/json' },
     });

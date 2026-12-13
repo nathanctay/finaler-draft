@@ -1,6 +1,8 @@
 import { pathToFileURL } from 'node:url';
 import { Pool } from 'pg';
 import { createPostgresAccountPurgeStore } from './accountPurge.js';
+import { describeError } from './errorDescription.js';
+import { createPostgresErrorEventRecorder } from './errorEvents.js';
 import { loadRootEnvironment, shouldLoadRootEnvironment } from './environment.js';
 
 /**
@@ -70,12 +72,39 @@ export async function runAccountPurgeCli(
   try {
     const store = createPostgresAccountPurgeStore(pool as Pool);
     await store.run({ dryRun });
+    /*
+     * The `error_events` retention sweep rides along on this cron rather than getting its own.
+     *
+     * This is already the nightly housekeeping job with a database connection open, and a second
+     * Railway cron service for one `delete` would be more moving parts than the work justifies --
+     * including a second service whose build must produce its own entry point, which is the exact
+     * failure this cron itself shipped with (`progress/account-purge-cron.md`).
+     *
+     * Deliberately *after* the purge and outside its error path: a sweep failure must not make a
+     * successful purge report failure, and a purge failure must not be hidden by a sweep that
+     * worked. `dryRun` skips it, because a dry run must not delete anything.
+     */
+    if (!dryRun) {
+      const sweep = await createPostgresErrorEventRecorder(pool as Pool)
+        .sweep()
+        .catch((error: unknown) => {
+          console.error(
+            JSON.stringify({ error: describeError(error), event: 'error_event_sweep_failed' }),
+          );
+          return undefined;
+        });
+      if (sweep !== undefined) {
+        console.log(
+          JSON.stringify({ deleted: sweep.deleted, event: 'error_event_sweep_completed' }),
+        );
+      }
+    }
     return { exitCode: 0 };
   } catch (error) {
     console.error(
       JSON.stringify({
         event: 'account_purge_failed',
-        error: error instanceof Error ? error.name : 'UnknownError',
+        error: describeError(error),
       }),
     );
     return { exitCode: 1 };
@@ -110,7 +139,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     console.error(
       JSON.stringify({
         event: 'account_purge_unexpected_error',
-        error: error instanceof Error ? error.name : 'UnknownError',
+        error: describeError(error),
       }),
     );
     process.exitCode = 1;

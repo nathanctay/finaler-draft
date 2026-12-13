@@ -711,12 +711,31 @@ describe('persisted project API', () => {
     }
   });
 
-  it('logs only the error name for an unmapped internal error and returns the generic body', async () => {
-    const secretDetail = 'do-not-leak-connection-string';
+  /**
+   * **This test changed deliberately, and the reasoning belongs with it.** It used to assert the
+   * handler logged `{ err: 'Error' }` and nothing more -- the class name alone -- with a thrown
+   * message named `do-not-leak-connection-string` standing in for the concern behind that policy.
+   *
+   * The policy made production undiagnosable: for a `pg` error the class name is literally `error`,
+   * so a deadlock, a pool timeout and a null dereference were one indistinguishable line
+   * (`audit/05-infrastructure-and-operations.md`, INF-3). The handler now logs a bounded allowlist
+   * through `describeError`, message included.
+   *
+   * The old assertion's *intent* is kept rather than dropped, and strengthened: the stand-in string
+   * is now a real connection-string shape with a password in it, and the assertion is that the
+   * password does not appear. That is a stricter test than the original -- it passes only because
+   * `errorDescription.ts` scrubs credential shapes, where before it passed because nothing at all
+   * was logged.
+   */
+  it('logs a diagnosable description of an unmapped internal error, with credentials scrubbed', async () => {
+    const secretPassword = 's3cr3t-p4ssw0rd';
     const failingStore: ProjectStore = {
       ...store,
       listProjects: async () => {
-        throw new Error(secretDetail);
+        throw Object.assign(
+          new Error(`connection failed: postgres://app:${secretPassword}@db.internal:5432/finaler`),
+          { code: '08006' },
+        );
       },
     };
     const app = await buildApp({ auth, projects: failingStore });
@@ -732,7 +751,319 @@ describe('persisted project API', () => {
       });
       expect(response.statusCode).toBe(500);
       expect(response.json()).toEqual({ error: 'Internal server error' });
-      expect(errorSpy).toHaveBeenCalledWith({ err: 'Error' }, 'Request failed');
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      const [logged, logMessage] = errorSpy!.mock.calls[0]! as [
+        {
+          failure: { code?: string; message?: string; name: string; stack?: string };
+          route?: string;
+        },
+        string,
+      ];
+      expect(logMessage).toBe('Request failed');
+      // Diagnosable: the code names the failure, the route names where, the stack names the throw.
+      expect(logged.failure.code).toBe('08006');
+      expect(logged.route).toBe('/api/projects');
+      expect(logged.failure.stack).toBeDefined();
+      // And the password that was in the message does not survive into the log.
+      expect(JSON.stringify(logged)).not.toContain(secretPassword);
+      expect(logged.failure.message).toContain('[redacted]');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('records a 500 as an error event without the request waiting on it', async () => {
+    /*
+     * The wiring the recorder's own suite cannot prove: that the handler actually calls it, with
+     * the same description it logged and the route pattern rather than the resolved URL.
+     *
+     * The fake recorder's `record` resolves nothing and is synchronous, which is the point -- the
+     * response is asserted to have come back regardless, so a hanging recorder could not hold a
+     * failed request open.
+     */
+    const recorded: { context: unknown; described: unknown }[] = [];
+    // A *parameterized* route on purpose. With `/api/projects`, the route pattern and the resolved
+    // URL are the same string, so the assertion below could not tell them apart -- a mutation that
+    // recorded `request.url` survived against that route. Here they genuinely differ.
+    const failingStore: ProjectStore = {
+      ...store,
+      listScreenplays: async () => {
+        throw Object.assign(new Error('pool exhausted'), { code: '53300' });
+      },
+    };
+    const app = await buildApp({
+      auth,
+      errorEvents: {
+        record: (described, context) => recorded.push({ context, described }),
+        sweep: async () => ({ deleted: 0 }),
+      },
+      projects: failingStore,
+    });
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url: '/api/projects/5d0c5594-64f4-4ca1-a1bd-b4b4840f8e7f/screenplays',
+        headers: { cookie: 'session=test' },
+      });
+      expect(response.statusCode).toBe(500);
+      expect(recorded).toHaveLength(1);
+      expect(recorded[0]!.described).toMatchObject({ code: '53300', name: 'Error' });
+      expect(recorded[0]!.context).toMatchObject({
+        event: 'request_failed',
+        method: 'GET',
+        // The route *pattern*, with the id still a placeholder. A resolved URL would carry the
+        // project id into the table and fragment one fault into a row per project.
+        route: '/api/projects/:id/screenplays',
+      });
+      const context = recorded[0]!.context as {
+        clientRoute?: string;
+        requestId?: string;
+        userId?: string;
+      };
+      // The join key back to the full request log line, where Fastify writes the same value as
+      // `reqId` alongside the resolved URL and the client address.
+      expect(context.requestId).toEqual(expect.any(String));
+      // And the account that hit it, which is what makes the row answer "who can I ask".
+      expect(context.userId).toBe('actor-1');
+      // No `x-client-route` was sent on this request, so there is no screen to name.
+      expect(context.clientRoute).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('records the screen a 500 came from when the client names it', async () => {
+    const recorded: { context: unknown }[] = [];
+    const failingStore: ProjectStore = {
+      ...store,
+      listProjects: async () => {
+        throw new Error('boom');
+      },
+    };
+    const app = await buildApp({
+      auth,
+      errorEvents: {
+        record: (_described, context) => recorded.push({ context }),
+        sweep: async () => ({ deleted: 0 }),
+      },
+      projects: failingStore,
+    });
+    try {
+      await app.inject({
+        method: 'GET',
+        url: '/api/projects',
+        headers: { cookie: 'session=test', 'x-client-route': '/projects/$projectId' },
+      });
+      // The screen, which the API route alone could not have told us: `/api/projects` is read from
+      // the dashboard and from inside a project.
+      expect((recorded[0]!.context as { clientRoute?: string }).clientRoute).toBe(
+        '/projects/$projectId',
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('ignores a client route header that is not a route pattern', async () => {
+    /*
+     * The header is unauthenticated, attacker-controlled input. This asserts the end-to-end
+     * refusal, not just the reader's: a hostile value must not reach the recorder at all.
+     */
+    const recorded: { context: unknown }[] = [];
+    const failingStore: ProjectStore = {
+      ...store,
+      listProjects: async () => {
+        throw new Error('boom');
+      },
+    };
+    const app = await buildApp({
+      auth,
+      errorEvents: {
+        record: (_described, context) => recorded.push({ context }),
+        sweep: async () => ({ deleted: 0 }),
+      },
+      projects: failingStore,
+    });
+    try {
+      await app.inject({
+        method: 'GET',
+        url: '/api/projects',
+        headers: {
+          cookie: 'session=test',
+          'x-client-route': 'INT. A WRITER’S PRIVATE SCENE - NIGHT',
+        },
+      });
+      const context = recorded[0]!.context as { clientRoute?: string };
+      expect(context.clientRoute).toBeUndefined();
+      // Nowhere in the recorded context, not merely absent from one field.
+      expect(JSON.stringify(context)).not.toContain('PRIVATE SCENE');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('emits the described error to the log stream, not a Fastify-flattened one', async () => {
+    /*
+     * **The test that was missing, and whose absence let a real defect ship green.** Every other
+     * assertion about logging in this file spies on `request.log.error` and reads what was *passed
+     * in*. Fastify installs `pino.stdSerializers.err` on the key `err`
+     * (`fastify/lib/logger-pino.js`), so what a handler passes and what reaches stdout are
+     * different objects: under `err`, the described error came out as `{"type":"Object"}` with the
+     * message and stack flattened and **every structured field gone** -- no SQLSTATE, no table, no
+     * cause. Forcing a real 500 against a running server is what exposed it.
+     *
+     * This reads the emitted line, so the serialization contract is pinned rather than assumed.
+     */
+    const lines: Record<string, unknown>[] = [];
+    const failingStore: ProjectStore = {
+      ...store,
+      listProjects: async () => {
+        throw new Error('Could not load projects', {
+          cause: Object.assign(new Error('deadlock detected'), {
+            code: '40P01',
+            table: 'document_revisions',
+          }),
+        });
+      },
+    };
+    const previous = process.env.NODE_ENV;
+    // The logger is at `warn` outside production, and this is an `error`, so either level emits --
+    // production is set so the level matches what a real deployment uses.
+    process.env.NODE_ENV = 'production';
+    try {
+      const app = await buildApp({
+        auth,
+        logStream: {
+          write: (line) => {
+            lines.push(JSON.parse(line) as Record<string, unknown>);
+          },
+        },
+        projects: failingStore,
+      });
+      try {
+        await app.inject({
+          method: 'GET',
+          url: '/api/projects',
+          headers: { cookie: 'session=test' },
+        });
+      } finally {
+        await app.close();
+      }
+    } finally {
+      if (previous === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previous;
+    }
+
+    const emitted = lines.find((line) => line.event === 'request_failed');
+    expect(
+      emitted,
+      `no request_failed line was emitted; got ${JSON.stringify(lines)}`,
+    ).toBeDefined();
+    const failure = emitted!.failure as {
+      cause?: { code?: string; table?: string };
+      code?: string;
+      name?: string;
+      type?: string;
+    };
+    // The SQLSTATE survives serialization -- the field an operator actually needs.
+    expect(failure.cause?.code).toBe('40P01');
+    expect(failure.cause?.table).toBe('document_revisions');
+    expect(failure.name).toBe('Error');
+    // And it was not run through Fastify's Error serializer, whose signature is this `type` field.
+    expect(failure.type).toBeUndefined();
+  });
+
+  describe('the deliberate-failure route', () => {
+    it('does not exist unless it is asked for', async () => {
+      // Default-off: every other app built in this file must not carry it.
+      const app = await buildApp({ auth, projects: store });
+      try {
+        expect((await app.inject({ method: 'GET', url: '/api/test/boom' })).statusCode).toBe(404);
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('refuses to exist under NODE_ENV=production even when it is asked for', async () => {
+      /*
+       * The second of the two independent gates, matching `/api/test/last-mail`'s own reasoning:
+       * `FINALER_SYSTEM_TEST` is not a production kill switch -- `server.ts` also uses it to relax
+       * the persistence check -- so one misplaced environment variable must not be enough to hand
+       * anyone a route that returns 500 on demand.
+       */
+      const previous = process.env.NODE_ENV;
+      process.env.NODE_ENV = 'production';
+      try {
+        const app = await buildApp({ auth, projects: store, testErrors: true });
+        try {
+          expect((await app.inject({ method: 'GET', url: '/api/test/boom' })).statusCode).toBe(404);
+        } finally {
+          await app.close();
+        }
+      } finally {
+        if (previous === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = previous;
+      }
+    });
+
+    it('throws a failure that exercises every guard at once', async () => {
+      /*
+       * The point of the route: one request should demonstrate the whole logging contract. This
+       * asserts what the operator will see, so the route stays a useful instrument rather than
+       * drifting into a throw that happens to prove nothing.
+       */
+      const recorded: { context: unknown; described: unknown }[] = [];
+      const app = await buildApp({
+        auth,
+        errorEvents: {
+          record: (described, context) => recorded.push({ context, described }),
+          sweep: async () => ({ deleted: 0 }),
+        },
+        projects: store,
+        testErrors: true,
+      });
+      try {
+        const response = await app.inject({ method: 'GET', url: '/api/test/boom' });
+        expect(response.statusCode).toBe(500);
+        expect(response.json()).toEqual({ error: 'Internal server error' });
+
+        const described = recorded[0]!.described as {
+          cause?: { code?: string; detail?: string; table?: string };
+          message?: string;
+        };
+        // The SQLSTATE, visible through the wrapper -- the defect a real row first exposed.
+        expect(described.cause?.code).toBe('40P01');
+        expect(described.cause?.table).toBe('document_revisions');
+        // The password in the outer message, scrubbed.
+        expect(described.message).toContain('[redacted]');
+        expect(described.message).not.toContain('s3cr3t-p4ssw0rd');
+        // And `detail`, which names an email address, absent entirely.
+        expect(described.cause).not.toHaveProperty('detail');
+        expect(JSON.stringify(recorded[0])).not.toContain('writer@example.test');
+      } finally {
+        await app.close();
+      }
+    });
+  });
+
+  it('still answers a 500 when no error-event recorder is wired at all', async () => {
+    // stdout is the primary record, so an app without the recorder must be unaffected -- every
+    // other test in this file builds one that way, and this asserts it rather than relying on it.
+    const failingStore: ProjectStore = {
+      ...store,
+      listProjects: async () => {
+        throw new Error('boom');
+      },
+    };
+    const app = await buildApp({ auth, projects: failingStore });
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url: '/api/projects',
+        headers: { cookie: 'session=test' },
+      });
+      expect(response.statusCode).toBe(500);
+      expect(response.json()).toEqual({ error: 'Internal server error' });
     } finally {
       await app.close();
     }
@@ -2130,7 +2461,11 @@ describe('billing checkout API', () => {
     }
   });
 
-  it('logs by error name, not a Stripe-shaped line, when checkout fails for a reason other than a Stripe rejection', async () => {
+  it('logs a described error, not a Stripe-shaped line, when checkout fails for a reason other than a Stripe rejection', async () => {
+    // The distinction this test exists for is unchanged: a non-Stripe failure must not be reported
+    // through the Stripe-specific field set, because those fields would all be absent and the line
+    // would read as a Stripe rejection that carried no detail. What changed is the fallback's own
+    // payload -- `err` is now a described error rather than a bare class name.
     const app = await buildApp({
       auth: billingAuth,
       billing: fakeBilling({ checkoutError: new Error('boom') }),
@@ -2148,9 +2483,17 @@ describe('billing checkout API', () => {
       });
       expect(response.statusCode).toBe(502);
       expect(errorSpy).toHaveBeenCalledWith(
-        { event: 'stripe_request_failed', operation: 'checkout_session', err: 'Error' },
+        {
+          event: 'stripe_request_failed',
+          operation: 'checkout_session',
+          failure: expect.objectContaining({ message: 'boom', name: 'Error' }),
+        },
         'A billing request failed for a reason other than a Stripe API rejection',
       );
+      // None of Stripe's own structured fields may appear on a failure Stripe did not report.
+      const [loggedPayload] = errorSpy!.mock.calls[0]! as [Record<string, unknown>, string];
+      expect(loggedPayload).not.toHaveProperty('stripeErrorType');
+      expect(loggedPayload).not.toHaveProperty('stripeErrorCode');
     } finally {
       await app.close();
     }
