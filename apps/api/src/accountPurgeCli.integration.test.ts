@@ -70,9 +70,27 @@ describe.skipIf(!databaseUrl)('accountPurgeCli (real process)', () => {
       env: { ...process.env, DATABASE_URL: databaseUrl, FINALER_SYSTEM_TEST: 'true' },
       timeout: 20_000,
     });
-    const lastLine = stdout.trim().split('\n').at(-1) ?? '';
-    const logged = JSON.parse(lastLine) as { event: string };
-    expect(logged.event).toBe('account_purge_completed');
+    /*
+     * Searched for by name rather than read off the last line. The ordering was never the contract
+     * -- this test is about the process exiting 0 and terminating on its own -- and the positional
+     * read broke the moment the cron gained a second job, which is a test that was coupled to
+     * something it did not mean to assert.
+     *
+     * Both events are asserted now, which is strictly more than before: in a real process, against
+     * a real database, this proves the nightly cron both purges and sweeps.
+     */
+    const events = stdout
+      .trim()
+      .split('\n')
+      .flatMap((line) => {
+        try {
+          return [(JSON.parse(line) as { event: string }).event];
+        } catch {
+          return [];
+        }
+      });
+    expect(events).toContain('account_purge_completed');
+    expect(events).toContain('error_event_sweep_completed');
   }, 25_000);
 
   it('exits with code 0 in --dry-run mode too', async () => {

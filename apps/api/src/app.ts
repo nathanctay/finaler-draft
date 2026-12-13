@@ -27,6 +27,9 @@ import {
 } from '@finaler-draft/entitlements';
 import { mintConnectionToken, CONNECTION_TOKEN_TTL_MS } from '@finaler-draft/collab-token';
 import type { EntitlementStore } from './entitlementStore.js';
+import { describeError } from './errorDescription.js';
+import { CLIENT_ROUTE_HEADER, readClientRoute } from './clientRouteHeader.js';
+import type { ErrorEventRecorder } from './errorEvents.js';
 import type { MailMessage } from '@finaler-draft/auth-server/mail';
 import {
   FEEDBACK_RATE_LIMIT_WINDOW_MS,
@@ -212,6 +215,24 @@ export interface BuildAppOptions {
    */
   testMail?: { latestTo(to: string): MailMessage | undefined } | undefined;
   /**
+   * Registers `GET /api/test/boom`, which throws on purpose so the error-logging path
+   * (`errorDescription.ts`) and the `error_events` recorder can be exercised against a real
+   * running stack rather than only in tests.
+   *
+   * Gated exactly like `testMail` above and for the same reason -- two independent conditions. This
+   * option alone is not enough: `FINALER_SYSTEM_TEST`, the flag that sets it upstream, is not a
+   * production kill switch (`server.ts` also uses it to relax the persistence check), so one
+   * misplaced environment variable must not be enough to hand anyone a route that returns 500 on
+   * demand. The route additionally refuses to exist under `NODE_ENV=production`.
+   */
+  testErrors?: boolean | undefined;
+  /**
+   * Where log output goes. Injected only by tests that need to assert on the *emitted* line rather
+   * than on what was handed to the logger -- see the `logger` block below for why that distinction
+   * has already cost a real defect.
+   */
+  logStream?: { write(line: string): void } | undefined;
+  /**
    * Backs `POST /api/collab/connection-token`. `undefined` here means the route is not
    * registered at all (mirroring `stripe`/`billing`'s own "absent means no route" contract) --
    * the correct behaviour for any environment without `COLLAB_TOKEN_SECRET` configured, the same
@@ -275,6 +296,16 @@ export interface BuildAppOptions {
    * whether, the best-effort notification email goes.
    */
   feedback?: FeedbackStore;
+  /**
+   * Records 500s into `error_events`, aggregated by fingerprint, so there is something queryable
+   * to ask "what is breaking" of -- the audit's second INF-3 point, that nothing was watching the
+   * logs at all.
+   *
+   * Optional, and absent in tests that do not care: stdout remains the primary record either way
+   * (see `errorEvents.ts` for why that ordering is deliberate), so an app built without this is
+   * fully diagnosable, just not queryable.
+   */
+  errorEvents?: ErrorEventRecorder;
   /**
    * Account deletion (progress/account-deletion-backend.md). Backs
    * `GET /api/account/owned-projects-with-collaborators` (the read-only precheck) and
@@ -861,7 +892,7 @@ function logStripeRequestFailure(request: FastifyRequest, operation: string, err
     {
       event: 'stripe_request_failed',
       operation,
-      err: error instanceof Error ? error.name : 'UnknownError',
+      failure: describeError(error),
     },
     'A billing request failed for a reason other than a Stripe API rejection',
   );
@@ -873,6 +904,14 @@ export async function buildApp(options: BuildAppOptions = {}) {
     logger: {
       level: process.env.NODE_ENV === 'production' ? 'info' : 'warn',
       redact: ['req.headers.authorization', 'req.headers.cookie', 'res.headers.set-cookie'],
+      /*
+       * A test seam, and one worth the surface it costs: Fastify wraps the logger with its own
+       * serializers, so what a handler *passes* to `log.error` and what actually reaches stdout are
+       * different objects. Asserting on a spy proves only the former -- which is exactly how a
+       * defect that erased the SQLSTATE from every production log line passed a full test suite.
+       * With a stream injected, a test can read the emitted line.
+       */
+      ...(options.logStream ? { stream: options.logStream } : {}),
     },
   });
   app.setValidatorCompiler(validatorCompiler);
@@ -929,10 +968,40 @@ export async function buildApp(options: BuildAppOptions = {}) {
     if (error instanceof z.ZodError) return reply.code(400).send({ error: 'Invalid request' });
     if (error.statusCode !== undefined && error.statusCode >= 400 && error.statusCode < 500)
       return reply.code(error.statusCode).send({ error: 'Invalid request' });
-    request.log.error(
-      { err: error instanceof Error ? error.name : 'UnknownError' },
-      'Request failed',
-    );
+    /*
+     * **The one line a production incident will be diagnosed from.** It used to carry the error's
+     * class name and nothing else, which for a `pg` error is literally `error` and for most
+     * application errors is `Error` -- so a deadlock, a pool timeout, a constraint violation and a
+     * null dereference were indistinguishable. `describeError` supplies a bounded allowlist
+     * (SQLSTATE, constraint, routine, stack, one level of `cause`) while still refusing the fields
+     * that can carry row data; see `errorDescription.ts` for which fields, and why each.
+     *
+     * The route is logged alongside it rather than left to Fastify's own request line, so one grep
+     * for this event yields both the failure and where it happened. The route *pattern* is used,
+     * not the resolved URL: the resolved path carries ids, and the pattern is what groups repeated
+     * occurrences of the same fault.
+     */
+    // Described once and used twice: the log line and the `error_events` row must agree, and
+    // describing twice would also walk the stack and run the scrubber twice per failure.
+    const described = describeError(error);
+    const context = {
+      event: 'request_failed' as const,
+      method: request.method,
+      // The screen, from the browser's own header -- validated, because it is untrusted input.
+      clientRoute: readClientRoute(request.headers[CLIENT_ROUTE_HEADER]),
+      requestId: request.id,
+      route: request.routeOptions.url ?? 'unmatched',
+      // Present only once the authentication hook has run, which is exactly right: a 500 from an
+      // unauthenticated route has no actor to name, and guessing one would be worse than a null.
+      userId: request.actorId,
+    };
+    request.log.error({ ...context, failure: described }, 'Request failed');
+    /*
+     * Deliberately not awaited, and deliberately after the log line. The log is the record; this is
+     * the index. `record` returns `void` rather than a promise precisely so this call site cannot
+     * accidentally make a failed request wait on a database write -- see `errorEvents.ts`.
+     */
+    options.errorEvents?.record(described, context);
     return reply.code(500).send({ error: 'Internal server error' });
   });
   app.addHook('onSend', async (request, reply) => {
@@ -1010,6 +1079,36 @@ export async function buildApp(options: BuildAppOptions = {}) {
   // environment. One misplaced environment variable must not be enough to serve account-recovery
   // tokens to anyone who asks, so the route additionally refuses to exist under
   // `NODE_ENV=production` regardless of what it was passed.
+  /*
+   * Throws a deliberately realistic failure, so that looking at one log line and one
+   * `error_events` row shows every guard working at once:
+   *
+   *  - the **message** carries a connection string, which must come back `[redacted]`;
+   *  - the **cause** is `pg`-shaped with `40P01`, so `error_code` must show the SQLSTATE even
+   *    though the outer error has none -- the wrapped shape that was a real defect;
+   *  - the cause's **`detail`** names an email address, which must not appear anywhere.
+   *
+   * Unauthenticated and registered ahead of the actor hook, like `/api/test/last-mail`: forcing an
+   * error should not require a session, since the point is to inspect the logging.
+   */
+  if (options.testErrors === true && process.env.NODE_ENV !== 'production') {
+    typedApp.get('/api/test/boom', {}, async () => {
+      const databaseFailure = Object.assign(new Error('deadlock detected'), {
+        code: '40P01',
+        constraint: 'document_revisions_pkey',
+        detail: 'Process 123 waits for ShareLock on a row held by writer@example.test',
+        routine: 'DeadLockReport',
+        schema: 'public',
+        severity: 'ERROR',
+        table: 'document_revisions',
+      });
+      throw new Error(
+        'Could not save the revision via postgres://app:s3cr3t-p4ssw0rd@db.internal:5432/finaler',
+        { cause: databaseFailure },
+      );
+    });
+  }
+
   if (options.testMail && process.env.NODE_ENV !== 'production') {
     typedApp.get(
       '/api/test/last-mail',
@@ -1097,7 +1196,10 @@ export async function buildApp(options: BuildAppOptions = {}) {
           request.log.warn(
             {
               event: 'stripe_webhook_signature_rejected',
-              err: error instanceof Error ? error.name : 'UnknownError',
+              // `describeError` drops `message` for every `Stripe*` class, which is what keeps the
+              // raw header and payload this error carries out of the log. The actionable hint
+              // below is this route's own text, not the error's.
+              failure: describeError(error),
             },
             'Rejected a webhook request with an invalid or missing signature -- if this is ' +
               'unexpected, check that STRIPE_WEBHOOK_SECRET matches the currently running ' +
@@ -1200,7 +1302,8 @@ export async function buildApp(options: BuildAppOptions = {}) {
         request.log.error(
           {
             event: 'railway_webhook_mail_failed',
-            err: error instanceof Error ? error.name : 'UnknownError',
+            // Same reasoning as `feedback.ts`: a mail-send failure can name the recipient.
+            failure: describeError(error, { withholdMessage: true }),
           },
           'Failed to send a deployment alert email',
         );
@@ -1259,7 +1362,11 @@ export async function buildApp(options: BuildAppOptions = {}) {
           return reply.code(response.status).send(response.body ? await response.text() : null);
         } catch (error) {
           request.log.error(
-            { err: error instanceof Error ? error.name : 'UnknownError' },
+            // The audit named this site alongside the global handler: a 500 out of the auth
+            // proxy used to say only `Error`, which covers a Better Auth fault, a failed
+            // database round trip and an unreachable mail provider alike. Credentials are in
+            // the request *body*, which is never logged -- not in the error description.
+            { event: 'auth_request_failed', failure: describeError(error) },
             'Authentication request failed',
           );
           return reply.code(500).send({ error: 'Authentication failed' });

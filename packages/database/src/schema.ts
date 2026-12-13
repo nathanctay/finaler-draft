@@ -783,3 +783,81 @@ export const membershipInvitations = pgTable(
       .where(sql`${table.status} in ('accepted', 'declined')`),
   ],
 );
+
+/**
+ * Production errors, **aggregated by fingerprint rather than one row per occurrence**.
+ *
+ * The owner asked for logs in the database. This is the shape that request takes here, and the
+ * reasoning is worth keeping because the obvious alternative is worse in a specific way: a table
+ * with one row per failing request writes most heavily during an incident, on the very database
+ * that is often the thing failing. When a 500 is *caused* by Postgres -- pool exhaustion, the
+ * advisory-lock deadlock this project has already had, a statement timeout -- a per-request log
+ * insert fails too, losing precisely the records worth having.
+ *
+ * So the division of labour is: **stdout stays the primary record** (Railway retains it, and it
+ * cannot fail because the database is unwell), and this table is a queryable *index* of what is
+ * breaking and how often. One row per distinct failure shape means the row count is bounded by the
+ * number of distinct faults -- tens -- rather than by traffic, and an incident that fires the same
+ * fault ten thousand times bumps a counter instead of writing ten thousand rows.
+ *
+ * **No `userId`, and no request body or headers.** `sample` holds the already-bounded,
+ * already-credential-scrubbed description that `apps/api/src/errorDescription.ts` produced for the
+ * log line -- the same bytes, no more. Keeping identities out of it is deliberate: this table lives
+ * in the primary database, so anything written here reaches the backups and the point-in-time
+ * recovery window, and would have to be purged by account deletion for that promise to stay true.
+ * An error shape needs no owner to be diagnosable.
+ */
+export const errorEvents = pgTable(
+  'error_events',
+  {
+    /**
+     * A stable hash of the fields that identify a *fault* rather than an occurrence: the event
+     * name, the error's class and code, the request method, the route pattern, and the top stack
+     * frame. Bounded by the codebase: finite routes, finite error codes, finite throw sites.
+     *
+     * The route *pattern* (`/api/screenplays/:screenplayId`) is used, never the resolved URL --
+     * the resolved path carries ids, which would both leak identifiers into this table and
+     * fragment one fault into a row per document.
+     */
+    fingerprint: varchar('fingerprint', { length: 64 }).primaryKey(),
+    event: text('event').notNull(),
+    errorName: text('error_name').notNull(),
+    errorCode: text('error_code'),
+    method: text('method'),
+    route: text('route'),
+    /** The most recent description, exactly as logged: bounded fields, credentials scrubbed. */
+    sample: jsonb('sample').notNull(),
+    occurrences: integer('occurrences').notNull().default(1),
+    /**
+     * Fastify's `request.id` for the most recent occurrence, which it also writes on every request
+     * log line as `reqId`. The join key between this row and the full log for that one request --
+     * resolved URL, client address, timing -- none of which belongs in this table.
+     */
+    lastRequestId: text('last_request_id'),
+    /**
+     * The account that hit this fault most recently. **`on delete set null` is what makes keeping
+     * it honest**: deleting an account clears it from here automatically, so this table cannot
+     * quietly outlive the data-retention promise `progress/account-deletion-backend.md` makes.
+     *
+     * Only the latest, because one row per fault is what bounds this table. It answers "who can I
+     * ask about this", not "how many people are affected".
+     */
+    lastUserId: text('last_user_id').references(() => user.id, { onDelete: 'set null' }),
+    /**
+     * The *screen* the most recent occurrence came from, as a client route pattern
+     * (`/projects/$projectId/screenplays/$screenplayId`) -- not the API route, which `route` above
+     * already holds, and not a resolved path, which would carry ids.
+     *
+     * Supplied by the browser in an `x-client-route` header, so it is **untrusted**: validated
+     * against a path shape by `apps/api/src/clientRouteHeader.ts` and, crucially, never part of a
+     * fault's fingerprint. If it were, a client could spray distinct values at one fault and
+     * multiply this table's rows, which is the one bound the whole design rests on.
+     */
+    lastClientRoute: text('last_client_route'),
+    firstSeen: timestamp('first_seen', { withTimezone: true }).defaultNow().notNull(),
+    lastSeen: timestamp('last_seen', { withTimezone: true }).defaultNow().notNull(),
+  },
+  // Descending, because every question asked of this table is "what is breaking now" -- and it is
+  // also the order the retention sweep deletes in.
+  (table) => [index('error_events_last_seen_index').on(table.lastSeen.desc())],
+);

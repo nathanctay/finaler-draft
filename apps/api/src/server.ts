@@ -7,6 +7,8 @@ import { createEntitlementEnforcedProjectStore } from './entitlementProjectStore
 import { createPostgresEntitlementStore } from './entitlementStore.js';
 import { loadRootEnvironment, shouldLoadRootEnvironment } from './environment.js';
 import { selectMailPort, type MailMessage } from '@finaler-draft/auth-server/mail';
+import { describeError } from './errorDescription.js';
+import { createPostgresErrorEventRecorder } from './errorEvents.js';
 import { createPostgresFeedbackStore } from './feedback.js';
 import { createFeedbackMailNotifier } from './feedbackMail.js';
 import { createInvitationMailNotifier } from './invitationMail.js';
@@ -76,6 +78,13 @@ try {
     : await buildApp(appOptions);
   await app.listen({ host: '0.0.0.0', port: environment.PORT });
 } catch (error) {
+  /*
+   * Was a local two-field `describeError` that passed `error.message` through **raw**. Replaced by
+   * the shared one, which is a strict improvement here rather than a tidy-up: a startup failure is
+   * often a bad `DATABASE_URL`, and the driver's message can echo that URL -- password included.
+   * The shared describer scrubs credential shapes, and adds the `code` and stack that make a
+   * failure to start diagnosable at all.
+   */
   console.error(JSON.stringify({ event: 'server_start_failed', error: describeError(error) }));
   process.exitCode = 1;
 }
@@ -257,6 +266,18 @@ async function buildPersistentApp(
     // mandatory), `undefined` is passed instead of a notifier, and the store simply never attempts
     // an email -- not a failure, just nothing to do, the identical "absent means not attempted"
     // contract every other optional dependency in this file already follows.
+    /*
+     * The queryable index of production faults (`errorEvents.ts`). Wired whenever persistence
+     * exists, with its own write failures reported through the app logger rather than thrown --
+     * the recorder must never escalate a 500 it was merely recording.
+     */
+    errorEvents: createPostgresErrorEventRecorder(pool, {
+      onRecordFailure: (error) =>
+        app.log.warn(
+          { event: 'error_event_record_failed', failure: describeError(error) },
+          'Could not record an error event; the error itself was still logged',
+        ),
+    }),
     feedback: createPostgresFeedbackStore(
       pool,
       persistence.FEEDBACK_MAIL_TO
@@ -310,6 +331,9 @@ async function buildPersistentApp(
           appOrigin,
         }
       : undefined,
+    // Same flag as `testMail`: a way to force a 500 on demand for inspecting the error-logging
+    // path. `app.ts` additionally refuses to register it under `NODE_ENV=production`.
+    testErrors: options.systemTestMode,
     testMail: options.systemTestMode ? { latestTo: (to) => testMailbox.get(to) } : undefined,
     // A cheap connectivity probe, not a migration-state check: it answers "can this process
     // reach the database at all," which is exactly what Railway's rollout gate needs to catch a
@@ -337,12 +361,4 @@ async function buildPersistentApp(
     await pool.end();
   });
   return app;
-}
-
-function describeError(error: unknown) {
-  if (error instanceof Error) {
-    return { name: error.name, message: error.message };
-  }
-
-  return { name: 'UnknownError', message: 'An unknown startup error occurred.' };
 }

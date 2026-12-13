@@ -14,6 +14,7 @@ export default defineConfig({
     '**/screenplay-diff-persistence.spec.ts',
     '**/invitations-persistence.spec.ts',
     '**/find-replace-persistence.spec.ts',
+    '**/client-route-persistence.spec.ts',
   ],
   timeout: 30_000,
   reporter: 'list',

@@ -103,6 +103,80 @@ describe('runAccountPurgeCli', () => {
     errorSpy.mockRestore();
   }, 10_000);
 
+  it('sweeps error events after a successful purge, and reports what it deleted', async () => {
+    // The sweep rides this cron rather than getting a service of its own; this proves it actually
+    // runs, since a retention sweep nobody invokes is the same unbounded-growth bug it prevents.
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const query = vi.fn(async (sql: string) =>
+      sql.includes('delete from error_events')
+        ? { rowCount: 4, rows: [] }
+        : { rowCount: 0, rows: [] },
+    );
+    const { pool } = fakePool({ query });
+
+    const result = await runAccountPurgeCli(
+      { DATABASE_URL: 'postgresql://example.test/db' },
+      [],
+      () => pool,
+    );
+
+    expect(result).toEqual({ exitCode: 0 });
+    const swept = logSpy.mock.calls
+      .map((call) => String(call[0]))
+      .find((line) => line.includes('error_event_sweep_completed'));
+    expect(swept).toBeDefined();
+    expect(JSON.parse(swept!)).toEqual({ deleted: 4, event: 'error_event_sweep_completed' });
+    logSpy.mockRestore();
+  });
+
+  it('does not sweep on a dry run, which must delete nothing', async () => {
+    // Typed by signature rather than by a declared-but-unused parameter, so `mock.calls` is typed
+    // for the filter below without tripping `no-unused-vars`.
+    const query = vi.fn<(sql: string) => Promise<{ rowCount: number; rows: never[] }>>(
+      async () => ({
+        rowCount: 0,
+        rows: [],
+      }),
+    );
+    const { pool } = fakePool({ query });
+
+    await runAccountPurgeCli(
+      { DATABASE_URL: 'postgresql://example.test/db' },
+      ['--dry-run'],
+      () => pool,
+    );
+
+    expect(
+      query.mock.calls.filter(([sql]) => sql.includes('delete from error_events')),
+    ).toHaveLength(0);
+  });
+
+  it('still reports success when only the sweep fails', async () => {
+    /*
+     * The separation that matters: a purge that worked must not report failure because the
+     * bookkeeping afterwards did not, and the sweep's failure must still be visible.
+     */
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const query = vi.fn(async (sql: string) => {
+      if (sql.includes('delete from error_events')) throw new Error('sweep blew up');
+      return { rowCount: 0, rows: [] };
+    });
+    const { pool } = fakePool({ query });
+
+    const result = await runAccountPurgeCli(
+      { DATABASE_URL: 'postgresql://example.test/db' },
+      [],
+      () => pool,
+    );
+
+    expect(result).toEqual({ exitCode: 0 });
+    const reported = errorSpy.mock.calls
+      .map((call) => String(call[0]))
+      .find((line) => line.includes('error_event_sweep_failed'));
+    expect(reported).toBeDefined();
+    errorSpy.mockRestore();
+  });
+
   it('still closes the pool exactly once, and reports exitCode 1, when the store throws', async () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const failingQuery = vi.fn(async () => {
@@ -119,9 +193,15 @@ describe('runAccountPurgeCli', () => {
 
     expect(result).toEqual({ exitCode: 1 });
     expect(end).toHaveBeenCalledTimes(1);
-    expect(errorSpy).toHaveBeenCalledWith(
-      JSON.stringify({ event: 'account_purge_failed', error: 'Error' }),
-    );
+    // The described error is what makes a failed overnight purge diagnosable from the cron's log
+    // alone: previously this line said `Error` and nothing else, so a connection reset, a
+    // constraint violation and a bug were indistinguishable the next morning.
+    const logged = JSON.parse(errorSpy.mock.calls[0]![0] as string) as {
+      error: { message?: string; name: string };
+      event: string;
+    };
+    expect(logged.event).toBe('account_purge_failed');
+    expect(logged.error).toMatchObject({ message: 'connection reset', name: 'Error' });
   });
 });
 

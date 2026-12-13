@@ -1,6 +1,7 @@
 import type { Pool } from 'pg';
 import { z } from 'zod';
 import { FEEDBACK_BODY_MAX_LENGTH } from '@finaler-draft/config';
+import { describeError } from './errorDescription.js';
 
 /**
  * The "Send feedback" capture path: a signed-in writer types a message in the app (reached from
@@ -201,7 +202,11 @@ async function notifyBestEffort(
       JSON.stringify({
         event: 'feedback_email_failed',
         feedbackId,
-        err: error instanceof Error ? error.name : 'UnknownError',
+        // `withholdMessage`: a mail provider names the recipient in its failure message as a
+        // matter of course, and this path's own test has asserted since it was written that
+        // neither the writer's address nor their feedback text may reach this line. `name`, `code`
+        // and `stack` still identify whether the provider refused, timed out, or was unreachable.
+        failure: describeError(error, { withholdMessage: true }),
       }),
     );
   }

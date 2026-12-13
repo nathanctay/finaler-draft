@@ -417,7 +417,10 @@ describe('deleteAccount', () => {
     expect((pool as { connect: ReturnType<typeof vi.fn> }).connect).not.toHaveBeenCalled();
     expect(errorSpy).toHaveBeenCalledTimes(1);
     const logged = JSON.parse(errorSpy.mock.calls[0]![0] as string);
-    expect(logged).toEqual({ event: 'account_deletion_stripe_cancellation_failed', err: 'Error' });
+    expect(logged).toEqual({
+      event: 'account_deletion_stripe_cancellation_failed',
+      failure: expect.objectContaining({ name: 'Error' }),
+    });
     errorSpy.mockRestore();
   });
 

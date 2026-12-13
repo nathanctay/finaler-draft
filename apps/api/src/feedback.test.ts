@@ -197,7 +197,7 @@ describe('PostgreSQL feedback store', () => {
       expect(logged).toEqual({
         event: 'feedback_email_failed',
         feedbackId,
-        err: 'Error',
+        failure: { name: 'Error', stack: expect.any(String) },
       });
       const loggedText = JSON.stringify(logged);
       expect(loggedText).not.toContain(validInput.body);

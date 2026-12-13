@@ -1,6 +1,7 @@
 import type { Pool, PoolClient } from 'pg';
 import type Stripe from 'stripe';
 import type { SubscriptionStore } from './stripeSubscriptions.js';
+import { describeError } from './errorDescription.js';
 
 /**
  * Account deletion (progress/account-deletion-backend.md, slice B of the launch-readiness
@@ -137,7 +138,10 @@ async function cancelStripeSubscription(
     console.error(
       JSON.stringify({
         event: 'account_deletion_stripe_cancellation_failed',
-        err: error instanceof Error ? error.name : 'UnknownError',
+        // `failure`, not `err`, for one convention across the codebase: these two happen to go
+        // through `console.error` and so escape Fastify's `err` serializer, but a later change to
+        // `request.log.error` here would silently start erasing the structured fields.
+        failure: describeError(error),
       }),
     );
     return 'failed';
